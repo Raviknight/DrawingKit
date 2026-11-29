@@ -331,6 +331,61 @@ def _axis_lines(lines):
     return vs, hs
 
 
+ICON = 6.0          # a closed rectangle smaller than this on both sides may be an icon
+TOUCH = 0.1
+
+
+def _drop_icons(vs, hs):
+    """Take out small closed rectangles that no other line meets at a corner:
+    pictograms drawn in a cell (like the little view icons on ASME sheets),
+    not cell walls. Rectangles that share a corner with other lines (a row
+    of small boxes drawn one by one) stay."""
+    def near(p, q):
+        return abs(p - q) <= TOUCH
+
+    def on_side(seg, pos, lo, hi, vertical):
+        x, a, b = seg
+        return near(x, pos) and a >= lo - TOUCH and b <= hi + TOUCH
+
+    def meets(px, py, rect_sides):
+        for x, a, b in vs:
+            if any(on_side((x, a, b), *s[1:], True) for s in rect_sides if s[0] == "v"):
+                continue
+            if abs(x - px) <= TOUCH and a - TOUCH <= py <= b + TOUCH:
+                return True
+        for y, a, b in hs:
+            if any(on_side((y, a, b), *s[1:], False) for s in rect_sides if s[0] == "h"):
+                continue
+            if abs(y - py) <= TOUCH and a - TOUCH <= px <= b + TOUCH:
+                return True
+        return False
+
+    def has_h(y, x0, x1):
+        return any(near(yy, y) and near(a, x0) and near(b, x1) for yy, a, b in hs)
+
+    found = []
+    short = [v for v in vs if v[2] - v[1] < ICON]
+    for i, (x0, a, b) in enumerate(short):
+        for x1, a1, b1 in short[i + 1:]:
+            if not (TOUCH < x1 - x0 < ICON or TOUCH < x0 - x1 < ICON):
+                continue
+            if not (near(a, a1) and near(b, b1)):
+                continue
+            l, r = min(x0, x1), max(x0, x1)
+            if not (has_h(a, l, r) and has_h(b, l, r)):
+                continue
+            sides = [("v", l, a, b), ("v", r, a, b), ("h", a, l, r), ("h", b, l, r)]
+            if any(meets(px, py, sides) for px in (l, r) for py in (a, b)):
+                continue
+            if sides not in found:
+                found.append(sides)
+    if not found:
+        return vs, hs
+    vs = [v for v in vs if not any(on_side(v, *s[1:], True) for f in found for s in f if s[0] == "v")]
+    hs = [h for h in hs if not any(on_side(h, *s[1:], False) for f in found for s in f if s[0] == "h")]
+    return vs, hs
+
+
 def _core(t):
     """A point well inside a text: (x, y) half a letter above the baseline."""
     w = max(len(t["text"] or t["field"]), 1) * t["size"] * 0.55
@@ -677,6 +732,7 @@ def import_svg(svg, path="", name=""):
                                    and s[2] - s[1] <= 5 * r for x, y, r in symbols)]
     hs = [s for s in hs if not any(abs(s[0] - y) < 0.6 and s[1] <= x <= s[2]
                                    and s[2] - s[1] <= 5 * r for x, y, r in symbols)]
+    vs, hs = _drop_icons(vs, hs)
     if path:
         rx0, ry0, rx1, ry1 = _region(path, data["width"], data["height"])
     else:

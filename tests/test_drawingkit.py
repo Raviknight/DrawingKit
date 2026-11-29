@@ -3389,6 +3389,8 @@ class TestTitleBlockDesigns(DocTest):
             self.assertIn('freecad:editable', b.svg(d, 0, 0))
             if rel.startswith("ASME/ANSIB"):
                 self.assertEqual(sum(1 for c in d["cells"] if c["kind"] == "projection"), 1)
+            # the little view icons on the ANSI C sheet don't cut the cell into bits
+            self.assertEqual([c for c in d["cells"] if min(c["w"], c["h"]) < 3], [], rel)
         # a projection symbol (two circles drawn as arcs, centre lines from wall to wall)
         svg = '''<svg xmlns="http://www.w3.org/2000/svg"
           xmlns:freecad="http://www.freecad.org/wiki/index.php?title=Svg_Namespace"
@@ -3406,6 +3408,25 @@ class TestTitleBlockDesigns(DocTest):
         d, _notes = BI.design_from_svg(svg)
         self.assertEqual([c["kind"] for c in sorted(d["cells"], key=lambda c: c["x"])],
                          ["field", "projection", "text"])
+        # a small square standing alone in a cell is an icon and is left out; small
+        # boxes that meet the cell's lines are cells
+        svg = '''<svg xmlns="http://www.w3.org/2000/svg"
+          xmlns:freecad="http://www.freecad.org/wiki/index.php?title=Svg_Namespace"
+          width="297mm" height="210mm" viewBox="0 0 297 210">
+          <g style="stroke:#000;fill:none">
+            <rect x="20" y="10" width="267" height="190"/>
+            <path d="M 187,180 H 287 M 187,180 V 200 M 237,180 V 200"/>
+            <rect x="237.3" y="190" width="4" height="4"/>
+            <rect x="275" y="180" width="4" height="4"/>
+            <rect x="279" y="180" width="4" height="4"/>
+          </g>
+          <text x="190" y="190" freecad:editable="title">T</text>
+          <text x="250" y="198">NOTE</text>
+        </svg>'''
+        d, _notes = BI.design_from_svg(svg)
+        small = sorted((c["x"], c["w"]) for c in d["cells"] if c["w"] < 5)
+        self.assertEqual(small, [(88, 4), (92, 4), (96, 4)])
+        self.assertEqual(b.problems(d), [])
 
     def test_problems_found(self):
         b = self.blocks
