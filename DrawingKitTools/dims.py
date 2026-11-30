@@ -18,11 +18,15 @@ def _is_angle(dim):
     return "Angle" in (dim.Type or "")
 
 
-def _limits(dim, nominal, upper, lower, dp):
-    """('60.05', '59.95'): the largest and smallest size allowed."""
+def _limits(dim, nominal, upper, lower, dp, after=""):
+    """('60.05', '59.95'): the largest and smallest size allowed. ``upper``
+    is the upper deviation, ``lower`` how far the lower one is below the
+    nominal (negative for a fit above it, like p6). Text after the size
+    ('AF', 'p6') goes on the upper line: TechDraw writes nothing after the
+    stacked limits."""
     unit = "°" if _is_angle(dim) else ""
-    return ("%.*f%s" % (dp, nominal + float(upper), unit),
-            "%.*f%s" % (dp, nominal - abs(float(lower)), unit))
+    return ("%.*f%s%s" % (dp, nominal + float(upper), unit, after),
+            "%.*f%s" % (dp, nominal - float(lower), unit))
 
 
 def _mm(q):
@@ -36,10 +40,12 @@ def read_dimension(dim):
     """Current settings of a dimension as a plain dict."""
     spec = dim.FormatSpec or "%.2w"
     if is_limits(dim):
-        m_ = re.search(r"\.(\d+)", dim.FormatSpecOverTolerance or "")
-        return {"before": spec.strip(), "after": "", "decimals": len(m_.group(1)) if m_ else 0,
+        over_text = dim.FormatSpecOverTolerance or ""
+        m_ = re.match(r"\s*[-+]?\d*(?:\.(\d+))?°?", over_text)
+        return {"before": spec.strip(), "after": over_text[m_.end():] if m_ else "",
+                "decimals": len(m_.group(1)) if m_ and m_.group(1) else 0,
                 "tol": "limits", "upper": _mm(dim.OverTolerance),
-                "lower": abs(_mm(dim.UnderTolerance)), "basic": False, "reference": False}
+                "lower": -_mm(dim.UnderTolerance), "basic": False, "reference": False}
     m = NUM.search(spec)
     if m is None:
         before, after, decimals = spec, "", 2
@@ -57,7 +63,7 @@ def read_dimension(dim):
     else:
         tol = "deviation"
     return {"before": before, "after": after, "decimals": decimals,
-            "tol": tol, "upper": over, "lower": abs(under),
+            "tol": tol, "upper": over, "lower": abs(under) if tol == "symmetric" else -under,
             "basic": bool(dim.TheoreticalExact), "reference": reference}
 
 
@@ -74,7 +80,11 @@ def set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, l
     """Write the settings into the dimension. A basic dimension has no
     tolerance (it is the theoretically exact value), so ``basic`` wins.
     ``tol='limits'`` writes the largest and smallest size (from the
-    measured value, or ``nominal``) stacked, as a limit dimension."""
+    measured value, or ``nominal``) stacked, as a limit dimension.
+    ``upper`` is the upper deviation and ``lower`` how far the lower one
+    lies below the size: 0.05 for -0.05, and negative when both lie above
+    it (a p6 shaft: upper 0.024, lower -0.015). A g6 shaft has both below:
+    upper -0.005, lower 0.014."""
     if tol not in TOL_TYPES:
         raise ValueError("Tolerance type must be one of %s" % ", ".join(TOL_TYPES))
     if tol != "none" and abs(float(upper)) < 1e-12 and abs(float(lower)) < 1e-12:
@@ -83,7 +93,7 @@ def set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, l
         if nominal is None:
             nominal = float(dim.getRawValue())
         dp = int(decimals)
-        hi, lo = _limits(dim, nominal, upper, lower, dp)
+        hi, lo = _limits(dim, nominal, upper, lower, dp, after.rstrip())
         prefix = before.strip()
         from . import standards
         if dim.Type == "Diameter" and not any(s in prefix for s in standards.DIAMETER_SIGNS):
@@ -95,7 +105,7 @@ def set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, l
         dim.FormatSpec = (prefix + " ") if prefix else " "
         dim.EqualTolerance = False
         dim.OverTolerance = float(upper)
-        dim.UnderTolerance = -abs(float(lower))
+        dim.UnderTolerance = -float(lower)
         dim.ArbitraryTolerances = True
         dim.FormatSpecOverTolerance = hi
         dim.FormatSpecUnderTolerance = lo
@@ -126,7 +136,7 @@ def set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, l
         dim.FormatSpecOverTolerance = "%.*f" % (dp, u)
         dim.FormatSpecUnderTolerance = "%.*f" % (dp, -u)
     else:
-        u, l_ = float(upper), -abs(float(lower))
+        u, l_ = float(upper), -float(lower)
         dim.EqualTolerance = False
         dim.OverTolerance = u
         dim.UnderTolerance = l_
@@ -145,7 +155,8 @@ def refresh_limits(page):
             if not d.isDerivedFrom("TechDraw::DrawViewDimension") or not is_limits(d):
                 continue
             s = read_dimension(d)
-            hi, lo = _limits(d, float(d.getRawValue()), s["upper"], s["lower"], s["decimals"])
+            hi, lo = _limits(d, float(d.getRawValue()), s["upper"], s["lower"], s["decimals"],
+                             s["after"])
         except Exception:
             continue
         if d.FormatSpecOverTolerance != hi or d.FormatSpecUnderTolerance != lo:

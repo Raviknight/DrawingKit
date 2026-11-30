@@ -91,13 +91,19 @@ def find_holes(shape):
         key = (round(c.x, 3), round(c.y, 3), round(c.z, 3),
                round(axis.x, 4), round(axis.y, 4), round(axis.z, 4), round(surf.Radius, 4))
         lo, hi = min(ts), max(ts)
+        u0, u1 = face.ParameterRange[:2]
         if key in groups:
             g = groups[key]
             g[3], g[4] = min(g[3], lo), max(g[4], hi)
+            g[5] += u1 - u0
         else:
-            groups[key] = [c, axis, surf.Radius, lo, hi]
+            groups[key] = [c, axis, surf.Radius, lo, hi, u1 - u0]
+    cones = _countersinks(shape)
     holes = []
-    for c, axis, r, lo, hi in groups.values():
+    for c, axis, r, lo, hi, turn in groups.values():
+        if turn < math.pi + 0.05:
+            continue            # half a cylinder: the round end of a slot, not a hole
+
         eps = max(0.01, r * 0.05)
         # probe just past each end near the wall (not on the axis, which may
         # still be inside a narrower hole below a counterbore)
@@ -110,12 +116,31 @@ def find_holes(shape):
         far = eps + r * 1.2
 
         def is_open(t, sgn):
+            if _drill_point(cones, c, axis, r, t, sgn):
+                return False    # ends in a drill point: blind, however thin the wall past it
             return not shape.isInside(c + w + axis * (t + sgn * eps), 1e-6, True) and \
                 not shape.isInside(c + w + axis * (t + sgn * far), 1e-6, True)
         open0 = is_open(lo, -1)
         open1 = is_open(hi, 1)
         holes.append(Hole(c, axis, r, lo, hi, open0 and open1))
-    return _merge_coaxial(holes, _countersinks(shape))
+    return _merge_coaxial(holes, cones)
+
+
+def _drill_point(cones, c, axis, r, t, sgn):
+    """True if a cone narrowing to a point carries on from the hole's end at
+    t (sgn: the side it would lie on): the point a drill leaves in a blind
+    hole."""
+    end = c + axis * t
+    for apex, cax, wide_c, wide_r, narrow_c, narrow_r, _ang in cones:
+        if abs(wide_r - r) > 1e-3 or not _same_line(c, axis, apex, cax):
+            continue
+        if (wide_c - end).Length > 1e-3:
+            continue
+        if narrow_r > r * 0.5 and (narrow_c - wide_c).Length > 1e-6:
+            continue            # a step down to a smaller hole, not a point
+        if (apex - end).dot(axis) * sgn > 0:
+            return True
+    return False
 
 
 def _same_line(c1, a1, c2, a2, tol=1e-3):
@@ -304,13 +329,31 @@ def _n(v, decimals=2):
 
 def value_spec(decimals=2):
     """TechDraw format for the measured diameter: '%.2w' drops trailing
-    zeros like TechDraw's own dimensions, so a sheet reads consistently."""
+    zeros like TechDraw's own dimensions, so a sheet reads consistently.
+    In inches it is '%.3f': three places, as inch drawings write them."""
+    if _inch():
+        return "%.3f"
     return "%%.%dw" % decimals
+
+
+def _inch():
+    """True when TechDraw writes dimension values in inches (FreeCAD's unit
+    system): the numbers DrawingKit types into a callout must match."""
+    from . import textlayer
+    return textlayer.values_unit() == "in"
+
+
+def _len(v, decimals=2):
+    """A length typed into a callout (depth, counterbore or countersink
+    size), in the unit TechDraw writes the measured value in."""
+    if _inch():
+        return "%.3f" % (v / 25.4)
+    return _n(v, decimals)
 
 
 def fill_value(spec, value, decimals=2):
     """The callout as printed: the measured value put into its format."""
-    return re.sub(r"%\.\d+[wf]", _n(value, decimals), spec, count=1)
+    return re.sub(r"%\.\d+[wf]", _len(value, decimals), spec, count=1)
 
 
 def callout_text(group, decimals=2):
@@ -329,21 +372,21 @@ def callout_text(group, decimals=2):
             spec = "%s%s THRU" % (count, name)
         else:
             spec = "%s%s%s %s %s %s %s %s" % (
-                count, diameter_sign(), value_spec(decimals), DEPTH_SYMBOL, _n(h.depth, decimals),
-                name, DEPTH_SYMBOL, _n(tdepth if tdepth is not None else h.depth, decimals))
+                count, diameter_sign(), value_spec(decimals), DEPTH_SYMBOL, _len(h.depth, decimals),
+                name, DEPTH_SYMBOL, _len(tdepth if tdepth is not None else h.depth, decimals))
     else:
         spec = "%s%s%s" % (count, diameter_sign(), value_spec(decimals))
         if h.through:
             spec += " THRU"
         else:
-            spec += " %s %s" % (DEPTH_SYMBOL, _n(h.depth, decimals))
+            spec += " %s %s" % (DEPTH_SYMBOL, _len(h.depth, decimals))
     if h.cbore:
         dia, depth = h.cbore
         spec += " %s %s%s %s %s" % (SPOTFACE if h.spotface else COUNTERBORE, diameter_sign(),
-                                    _n(dia, decimals), DEPTH_SYMBOL, _n(depth, decimals))
+                                    _len(dia, decimals), DEPTH_SYMBOL, _len(depth, decimals))
     if h.csink:
         dia, ang = h.csink
-        spec += " %s %s%s X %g°" % (COUNTERSINK, diameter_sign(), _n(dia, decimals), round(ang, 1))
+        spec += " %s %s%s X %g°" % (COUNTERSINK, diameter_sign(), _len(dia, decimals), round(ang, 1))
     return spec
 
 

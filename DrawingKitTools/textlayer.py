@@ -234,7 +234,15 @@ def dimension_record(dim):
     if dims.is_limits(dim):
         hi, lo = dim.FormatSpecOverTolerance, dim.FormatSpecUnderTolerance
         pre = spec.strip()
-        return {"text": ("%s %s / %s" % (pre, hi, lo)).strip(), "value_text": None,
+        text = ("%s %s / %s" % (pre, hi, lo)).strip()
+        # text after the size ('AF', 'p6') rides on the upper line
+        m = re.match(r"\s*[-+]?(?:\d+\.?\d*|\.\d+)°?", hi or "")
+        if m:
+            after = hi[m.end():].strip()
+            hi = m.group(0).strip()
+            if after:
+                text = ("%s %s / %s %s" % (pre, hi, lo, after)).strip()
+        return {"text": text, "value_text": None,
                 "value": value, "places": None, "upper": None, "lower": None,
                 "limits": [hi, lo], "type": "limit", "count": _count(spec)}
     printed = printed_text(dim)
@@ -266,8 +274,8 @@ def dimension_record(dim):
             ttype = "bilateral"
             upper = upper.lstrip("+±")
             lower = "-" + upper
-        elif abs(over) < 1e-12 or abs(under) < 1e-12:
-            ttype = "unilateral"
+        elif abs(over) < 1e-12 or abs(under) < 1e-12 or over * under > 0:
+            ttype = "unilateral"           # both limits on one side (a p6 or g6 fit too)
         else:
             ttype = "bilateral"            # unequal, either side of the nominal
     else:

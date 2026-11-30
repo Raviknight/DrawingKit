@@ -2241,13 +2241,22 @@ class DimensionDialog(ui.Popover):
                              ("deviation", "+ / −"), ("limits", "Limits")], settings["tol"], 80)
         self.tol.setToolTip("Limits: the largest and smallest size, stacked (e.g. 0.053 over "
                             "0.051), worked out from the measured size and the + / − values")
-        def fmt(v):
-            return ("%g" % abs(v)) if abs(v) > 1e-12 else ""
-        self.upper = ui.field(fmt(settings["upper"]), 56, "0.05", "Upper (or ±) tolerance")
-        self.lower = ui.field(fmt(settings["lower"]), 56, "0.05", "Lower tolerance (minus)")
-        validator = QtGui.QDoubleValidator(0.0, 1000.0, 6)
-        validator.setNotation(QtGui.QDoubleValidator.StandardNotation)
-        validator.setLocale(QtCore.QLocale.c())
+        def fmt(v, signed):
+            if abs(v) < 1e-12:
+                return ""
+            return ("%+g" % v) if signed else ("%g" % abs(v))
+        signed = settings["tol"] in ("deviation", "limits")
+        self.upper = ui.field(fmt(settings["upper"], signed), 56, "0.05",
+                              "Upper (or ±) tolerance. For a fit with both limits below "
+                              "the size (g6) type it with a minus: -0.005")
+        # the lower deviation as written on the drawing: -0.05, or +0.015 for
+        # a fit with both limits above the size (p6). A number with no sign
+        # means minus.
+        self.lower = ui.field(fmt(-settings["lower"], True), 56, "-0.05",
+                              "Lower tolerance: -0.05, or +0.015 when both limits lie above "
+                              "the size (a p6 fit). No sign means minus.")
+        validator = QtGui.QRegularExpressionValidator(
+            QtCore.QRegularExpression(r"[-+]?\d{0,4}([.,]\d{0,6})?"))
         self.upper.setValidator(validator)
         self.lower.setValidator(validator)
         self.add_row(self.tol, self.upper, self.lower, stretch=True)
@@ -2271,13 +2280,12 @@ class DimensionDialog(ui.Popover):
             self.tol.setEnabled(not basic)
             self.upper.setVisible(not basic and t != "none")
             self.lower.setVisible(not basic and t in ("deviation", "limits"))
-            self.after.setEnabled(t != "limits")
             self.reference.setEnabled(t != "limits")
             if value is not None:
                 dp = self.decimals.currentData()
                 if t == "limits" and not basic:
                     hi = value + _num(self.upper.text())
-                    lo = value - _num(self.lower.text())
+                    lo = value - self._lower()
                     self.value.setText("%.*f / %.*f" % (dp, hi, dp, lo))
                 else:
                     self.value.setText("%.*f" % (dp, value))
@@ -2291,10 +2299,18 @@ class DimensionDialog(ui.Popover):
     def exec_(self):
         return self.run()
 
+    def _lower(self):
+        """How far the lower limit lies below the size (negative above it)."""
+        t = self.lower.text().strip()
+        v = _num(t)
+        return v if not t.startswith(("+", "-")) else -v
+
     def choice(self):
+        t = self.tol.currentData()
+        upper = _num(self.upper.text())
         return {"before": self.before.text(), "after": self.after.text(),
-                "decimals": int(self.decimals.currentData()), "tol": self.tol.currentData(),
-                "upper": _num(self.upper.text()), "lower": _num(self.lower.text()),
+                "decimals": int(self.decimals.currentData()), "tol": t,
+                "upper": abs(upper) if t == "symmetric" else upper, "lower": self._lower(),
                 "basic": self.basic.isChecked(), "reference": self.reference.isChecked()}
 
 

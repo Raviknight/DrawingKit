@@ -1946,6 +1946,34 @@ class TestEditDimension(DocTest):
                                 nominal=10.0)
         self.assertEqual(d.FormatSpec, "⌀ ")
 
+    def test_fits_with_both_limits_on_one_side(self):
+        d = self.dim
+        # p6: both above the size
+        self.dims.set_dimension(d, before="⌀", after=" p6", decimals=3, tol="deviation",
+                                upper=0.024, lower=-0.015)
+        self.assertEqual((d.FormatSpecOverTolerance, d.FormatSpecUnderTolerance),
+                         ("+0.024", "+0.015"))
+        s = self.dims.read_dimension(d)
+        self.assertAlmostEqual(s["upper"], 0.024)
+        self.assertAlmostEqual(s["lower"], -0.015)
+        self.assertEqual(s["after"], " p6")
+        # g6: both below
+        self.dims.set_dimension(d, decimals=3, tol="deviation", upper=-0.005, lower=0.014)
+        self.assertEqual((d.FormatSpecOverTolerance, d.FormatSpecUnderTolerance),
+                         ("-0.005", "-0.014"))
+        # as limits, with the text after the size kept
+        self.dims.set_dimension(d, after=" p6", decimals=3, tol="limits", upper=0.024,
+                                lower=-0.015, nominal=8.0)
+        self.assertEqual((d.FormatSpecOverTolerance, d.FormatSpecUnderTolerance),
+                         ("8.024 p6", "8.015"))
+        s = self.dims.read_dimension(d)
+        self.assertEqual((s["after"], s["decimals"]), (" p6", 3))
+        self.assertAlmostEqual(s["lower"], -0.015)
+        from DrawingKitTools import textlayer
+        r = textlayer.dimension_record(d)
+        self.assertEqual(r["limits"], ["8.024", "8.015"])
+        self.assertTrue(r["text"].endswith("p6"))
+
 
 def plate_two_holes(doc):
     """80 x 50 x 10 plate, holes r5 at (20, 25) and (60, 25)."""
@@ -2403,6 +2431,39 @@ class TestAsmeHoles(DocTest):
         self.assertIsNone(plain.cbore)
         self.assertIsNone(plain.csink)
         self.assertEqual(self.h.callout_text([plain, plain]), "2X ⌀%.2w THRU")
+
+    def test_countersink_in_inches(self):
+        h = self.at(30, 10)
+        p = App.ParamGet("User parameter:BaseApp/Preferences/Units")
+        old = p.GetInt("UserSchema", 0)
+        p.SetInt("UserSchema", 3)                  # US customary: values in inches
+        try:
+            self.assertEqual(self.h.callout_text([h]), "⌀%.3f THRU ⌵ ⌀0.488 X 90°")
+        finally:
+            p.SetInt("UserSchema", old)
+
+    def test_blind_bore_with_a_drill_point_near_the_far_side(self):
+        # an 8 mm bore 14 deep into an 18 mm round bar, its drill point
+        # ending 1.6 mm short of the far side: blind, not THRU
+        import Part
+        bar = Part.makeCylinder(9, 100, App.Vector(-50, 0, 0), App.Vector(1, 0, 0))
+        bore = Part.makeCylinder(4, 14, App.Vector(0, 0, -9))
+        tip = Part.makeCone(4, 0, 4 * math.tan(math.radians(31)), App.Vector(0, 0, 5))
+        shape = bar.cut(bore.fuse(tip))
+        found = self.h.find_holes(shape)
+        self.assertEqual(len(found), 1)
+        self.assertFalse(found[0].through)
+        self.assertAlmostEqual(found[0].depth, 14.0, places=3)
+
+    def test_slot_ends_are_not_holes(self):
+        import Part
+        slot = Part.makeBox(35, 12, 30, App.Vector(35, -6, -5)) \
+            .fuse(Part.makeCylinder(6, 30, App.Vector(35, 0, -5))) \
+            .fuse(Part.makeCylinder(6, 30, App.Vector(70, 0, -5)))
+        plate = Part.makeBox(120, 40, 20, App.Vector(0, -20, 0)).cut(slot) \
+            .cut(Part.makeCylinder(3.4, 30, App.Vector(100, 0, -5)))
+        found = self.h.find_holes(plate.removeSplitter())
+        self.assertEqual([round(h.radius, 3) for h in found], [3.4])
 
 
 class TestAsmeFrame(DocTest):
