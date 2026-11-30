@@ -863,6 +863,9 @@ def plan_page(page, group, extras_views=(), layout=None, max_scale=None, scales=
                 break
         if best:
             break
+        free = _free_corner_plan(page, group, extras_views, s, pad)
+        if free is not None:
+            return s, free
     if not best:
         s = tried[-1]
         gw, gh = group_box(layout, s)
@@ -873,6 +876,13 @@ def plan_page(page, group, extras_views=(), layout=None, max_scale=None, scales=
     cx = (region[0] + region[2]) / 2.0
     cy = (region[1] + region[3]) / 2.0
     left, top = cx - tw / 2.0, cy + th / 2.0
+    return s, _positions(group, extras, layout, s, left, top, mode)
+
+
+def _positions(group, extras, layout, s, left, top, mode):
+    """Page positions of the group's anchor and the extra views, the whole
+    (tw x th, see _arrangements) laid out from its top-left corner."""
+    sizes = [sz for _, sz in extras]
     gw, gh = group_box(layout, s)
     ox, oy = anchor_offset(layout, s)
     positions = {group.Name: (left + gw / 2.0 + ox, top - gh / 2.0 + oy)}
@@ -890,7 +900,111 @@ def plan_page(page, group, extras_views=(), layout=None, max_scale=None, scales=
         for view, (w, h) in extras:
             positions[view.Name] = (x + w * s / 2.0, y - h * s / 2.0)
             x += w * s + GAP
-    return s, positions
+    return positions
+
+
+CORNERS = ("FrontTopRight", "FrontTopLeft", "FrontBottomRight", "FrontBottomLeft")
+LAYOUT_KEY, ITEMS_KEY = "__layout__", "__items__"
+
+
+def _free_corner_plan(page, group, extras_views, s, pad=None, step=2.0):
+    """A layout with the group's corner (isometric) views taken out of the
+    grid: in the grid an isometric makes a whole row and column as big as
+    itself, so a sheet the views would fit can be refused. The rest is laid
+    out from the top-left of a drawing region, and each corner view goes to
+    the free spot nearest where it belongs. Positions (as plan_page gives
+    them, plus the layout and the item offsets to use), or None."""
+    if not is_aligned(group):
+        return None             # TechDraw places the views itself
+    corners = [v for v in group.Views if v.Type in CORNERS]
+    if not corners:
+        return None
+    specs = [(v.Name, v.Type, v.Direction, v.XDirection) for v in group.Views
+             if v.Type not in CORNERS]
+    layout = group_layout(group, specs=specs)
+    extras = [(v, extra_view_size(v)) for v in extras_views]
+    sizes = [sz for _, sz in extras]
+    regions = _shrink(page_regions(page), pad)
+    gw, gh = group_box(layout, s)
+    shape = source_shape(group.Source)
+    for region in regions:
+        rw, rh = region[2] - region[0], region[3] - region[1]
+        for tw, th, mode in _arrangements(gw, gh, sizes, s):
+            if tw > rw + 1e-9 or th > rh + 1e-9:
+                continue
+            # start at the side the corner views don't go to, leaving them room
+            right = any(v.Type.endswith("Right") for v in corners) != is_first_angle(group)
+            left = region[0] if right else region[2] - tw
+            positions = _positions(group, extras, layout, s, left, region[3], mode)
+            taken = [(left, region[3] - th, left + tw, region[3])]
+            ax, ay = positions[group.Name]
+            items = {}
+            for v in corners:
+                w, h = projected_extent(shape, v.Direction, v.XDirection)
+                w, h = w * s, h * s
+                spot = _free_spot(regions, taken, w, h, (ax, ay), v.Type, is_first_angle(group),
+                                  step)
+                if spot is None:
+                    break
+                taken.append((spot[0] - w / 2.0, spot[1] - h / 2.0,
+                              spot[0] + w / 2.0, spot[1] + h / 2.0))
+                items[v.Name] = (spot[0] - ax, spot[1] - ay)
+            else:
+                # the rest into the middle of the room the corner views leave
+                main = taken[0]
+                others = taken[1:]
+                mid_x = [(region[0] + region[2]) / 2.0]
+                if right:
+                    lim = min([b[0] for b in others if b[3] > main[1] and b[1] < main[3]]
+                              + [region[2] + GAP])
+                    mid_x = (region[0] + lim - GAP) / 2.0
+                else:
+                    lim = max([b[2] for b in others if b[3] > main[1] and b[1] < main[3]]
+                              + [region[0] - GAP])
+                    mid_x = (lim + GAP + region[2]) / 2.0
+                dx = mid_x - (main[0] + main[2]) / 2.0
+                dy = (region[1] + region[3]) / 2.0 - (main[1] + main[3]) / 2.0
+                for ddx, ddy in ((dx, dy), (dx, 0.0), (0.0, dy), (0.0, 0.0)):
+                    moved = (main[0] + ddx, main[1] + ddy, main[2] + ddx, main[3] + ddy)
+                    if moved[0] >= region[0] - 1e-6 and moved[2] <= region[2] + 1e-6 and \
+                            not any(_overlaps(moved, b, GAP - 1e-6) for b in others):
+                        break
+                for k in list(positions):
+                    x, y = positions[k]
+                    positions[k] = (x + ddx, y + ddy)
+                positions[LAYOUT_KEY] = layout
+                positions[ITEMS_KEY] = {k: (x - ddx, y - ddy) for k, (x, y) in items.items()}
+                return positions
+    return None
+
+
+def _free_spot(regions, taken, w, h, anchor, vtype, first, step=2.0):
+    """Centre of a w x h box inside a region, GAP clear of ``taken``, as far
+    as it can be towards where a corner view of type ``vtype`` belongs
+    (up-right of the anchor for FrontTopRight in third angle...)."""
+    sx = 1 if vtype.endswith("Right") else -1
+    sy = 1 if "Top" in vtype else -1
+    if first:
+        sx, sy = -sx, -sy
+    best = None
+    for r in regions:
+        if r[2] - r[0] < w or r[3] - r[1] < h:
+            continue
+        nx = int((r[2] - r[0] - w) / step) + 1
+        ny = int((r[3] - r[1] - h) / step) + 1
+        for i in range(nx + 1):
+            x = min(r[0] + w / 2.0 + i * step, r[2] - w / 2.0)
+            for j in range(ny + 1):
+                y = min(r[1] + h / 2.0 + j * step, r[3] - h / 2.0)
+                box = (x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0)
+                if any(_overlaps(box, t, GAP) for t in taken):
+                    continue
+                # out in its corner of the sheet, clear of the other views'
+                # dimensions (as a drawing puts its isometric)
+                score = -(sx * (x - anchor[0]) + sy * (y - anchor[1]))
+                if best is None or score < best[0]:
+                    best = (score, x, y)
+    return None if best is None else (best[1], best[2])
 
 
 def page_content(page):
@@ -922,7 +1036,7 @@ def fits_at(page, group, extras_views, s, layout=None, pad=None):
         for tw, th, _ in _arrangements(gw, gh, sizes, s):
             if tw <= rw + 1e-9 and th <= rh + 1e-9:
                 return True
-    return False
+    return _free_corner_plan(page, group, extras_views, s, pad) is not None
 
 
 def _layout(page, group, extras, scale, positions, title_text=None):
@@ -1653,8 +1767,9 @@ def _apply_plan(page, group, extras, scale, positions):
         if view.Name in positions:
             view.X, view.Y = positions[view.Name]
     if is_aligned(group):
-        layout = group_layout(group)
+        layout = positions.get(LAYOUT_KEY) or group_layout(group)
         offsets = item_offsets(layout, scale)
+        offsets.update(positions.get(ITEMS_KEY) or {})    # corner views set apart
         for item in group.Views:
             if item.Name in offsets:
                 item.X, item.Y = offsets[item.Name]

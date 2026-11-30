@@ -460,6 +460,37 @@ class TestSectionsAndFit(DocTest):
         with self.assertRaises(ValueError):
             core.set_page_scale(self.page, 50.0, "50 : 1")
 
+    def test_isometric_set_apart_when_the_grid_does_not_fit(self):
+        # a tall plate: in the grid its isometric makes the top row and the
+        # right column as big as itself, though the sheet has room for it
+        # beside the views
+        import Part
+        obj = self.doc.addObject("Part::Feature", "Leaf")
+        obj.Shape = Part.makeBox(51, 18, 67)
+        self.doc.recompute()
+        page = core.create_page(self.doc, "A3", "Landscape")
+        group = core.add_standard_views(page, [obj], isometric=True)
+        self.doc.recompute()
+        real = core._free_corner_plan
+        try:
+            core._free_corner_plan = lambda *a, **k: None
+            grid = [s / 20.0 for s in range(20, 80) if not core.fits_at(page, group, [], s / 20.0)]
+        finally:
+            core._free_corner_plan = real
+        s = grid[0]
+        self.assertTrue(core.fits_at(page, group, [], s))
+        core.set_page_scale(page, s)
+        self.doc.recompute()
+        boxes = [core.view_box(v) for v in core.part_views(page)]
+        frame, title = core.drawing_area(page.Template.Template, *core.page_size(page))
+        for i, b in enumerate(boxes):
+            self.assertTrue(frame[0] - 0.01 <= b[0] and b[2] <= frame[2] + 0.01
+                            and frame[1] - 0.01 <= b[1] and b[3] <= frame[3] + 0.01)
+            self.assertFalse(title and b[0] < title[2] and title[0] < b[2]
+                             and b[1] < title[3] and title[1] < b[3])
+            for o in boxes[i + 1:]:
+                self.assertFalse(b[0] < o[2] and o[0] < b[2] and b[1] < o[3] and o[1] < b[3])
+
     def test_fill_sheet_is_non_standard_and_nts(self):
         fitted = core.fit_page(self.page)
         scale = core.fill_page(self.page)

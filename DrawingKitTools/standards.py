@@ -199,18 +199,46 @@ def fit_text_style(dim):
     if out is None:
         return False
     if out and style == "ASME Inlined":
+        before = _line_x(dim)
         vo.StandardAndStyle = "ASME Referencing"
         if AUTO_STYLE not in dim.PropertiesList:
             dim.addProperty("App::PropertyBool", AUTO_STYLE, "DrawingKit",
                             "Drawn ASME Referencing by DrawingKit while its text is outside")
             dim.setEditorMode(AUTO_STYLE, 2)
         setattr(dim, AUTO_STYLE, True)
+        _keep_line(dim, before)
         return True
     if not out and style == "ASME Referencing" and auto:
+        before = _line_x(dim)
         vo.StandardAndStyle = "ASME Inlined"
         setattr(dim, AUTO_STYLE, False)
+        _keep_line(dim, before)
         return True
     return False
+
+
+def _line_x(dim):
+    """Page x of an up-and-down dimension line (None for any other): in
+    the Referencing style TechDraw draws it at the end of the text's short
+    line, half the text's width from where Inlined has it."""
+    from . import annot
+    try:
+        (x0, _), (x1, _), (ux, uy) = annot.dimension_ends(dim)
+    except Exception:
+        return None
+    if abs(ux) > 1e-6:
+        return None
+    return x0
+
+
+def _keep_line(dim, before):
+    """Slide the text sideways so the dimension line stays where it was
+    when the style changes (a datum or frame on it stays on it, and the
+    line doesn't jump onto the part)."""
+    after = _line_x(dim)
+    if before is None or after is None or abs(after - before) < 1e-6:
+        return
+    dim.X = float(dim.X) + (before - after)
 
 
 def apply_to_page(page):
