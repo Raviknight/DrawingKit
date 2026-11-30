@@ -295,7 +295,10 @@ def chamfer_text(ent, style="iso"):
     from . import textlayer
     if textlayer.values_unit() == "in":
         # lengths shown in inches: three places, as an inch drawing reads
-        size = lambda v: "%.3f" % (v / 25.4)
+        # (ASME: no zero before the point, '.030')
+        from . import dims
+        nz = dims.drop_leading_zero if dims.no_leading_zero() else (lambda s: s)
+        size = lambda v: nz("%.3f" % (v / 25.4))
     else:
         size = _fmt
     leg = min(dx, dy)
