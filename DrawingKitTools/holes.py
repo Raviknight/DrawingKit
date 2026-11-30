@@ -271,13 +271,48 @@ def thread_designation(feat):
     elif ttype == "ISOMetricFineProfile":
         size = size.replace(".0", "") if size.endswith(".0") else size
     elif ttype in ("UNC", "UNF", "UNEF"):
-        size = "%s %s" % (size, ttype)
+        # ASME B1.1: size, threads per inch, series and class: '1/4-20 UNC-2B'
+        tpi = _threads_per_inch(feat, size, ttype)
+        size = "%s-%d %s" % (size, tpi, ttype) if tpi else "%s %s" % (size, ttype)
+        cls = str(getattr(feat, "ThreadClass", "") or "")
+        return "%s-%s" % (size, cls) if cls and cls != "None" else size
     elif ttype not in ("None", ""):
         size = "%s %s" % (ttype, size)
     cls = str(getattr(feat, "ThreadClass", "") or "")
     if cls and cls != "None":
         size = "%s - %s" % (size, cls)
     return size
+
+
+# threads per inch, ASME B1.1, for when the Hole feature doesn't say
+_UN_TPI = {
+    "UNC": {"#1": 64, "#2": 56, "#3": 48, "#4": 40, "#5": 40, "#6": 32, "#8": 32, "#10": 24,
+            "#12": 24, "1/4": 20, "5/16": 18, "3/8": 16, "7/16": 14, "1/2": 13, "9/16": 12,
+            "5/8": 11, "3/4": 10, "7/8": 9, "1": 8, "1 1/8": 7, "1 1/4": 7, "1 3/8": 6,
+            "1 1/2": 6, "1 3/4": 5, "2": 4.5},
+    "UNF": {"#0": 80, "#1": 72, "#2": 64, "#3": 56, "#4": 48, "#5": 44, "#6": 40, "#8": 36,
+            "#10": 32, "#12": 28, "1/4": 28, "5/16": 24, "3/8": 24, "7/16": 20, "1/2": 20,
+            "9/16": 18, "5/8": 18, "3/4": 16, "7/8": 14, "1": 12, "1 1/8": 12, "1 1/4": 12,
+            "1 3/8": 12, "1 1/2": 12},
+    "UNEF": {"#12": 32, "1/4": 32, "5/16": 32, "3/8": 32, "7/16": 28, "1/2": 28, "9/16": 24,
+             "5/8": 24, "11/16": 24, "3/4": 20, "13/16": 20, "7/8": 20, "15/16": 20, "1": 20},
+}
+
+
+def _threads_per_inch(feat, size, series):
+    """Threads per inch of a UN thread: from the Hole feature's pitch, or
+    the standard series."""
+    try:
+        pitch = float(getattr(getattr(feat, "ThreadPitch", 0.0), "Value",
+                              getattr(feat, "ThreadPitch", 0.0)))
+    except Exception:
+        pitch = 0.0
+    if pitch > 1e-6:
+        tpi = 25.4 / pitch
+        if abs(tpi - round(tpi)) < 0.05:
+            return int(round(tpi))
+    tpi = _UN_TPI.get(series, {}).get(size.strip())
+    return int(tpi) if tpi and float(tpi).is_integer() else None
 
 
 def _profile_centres(feat):
@@ -347,7 +382,9 @@ def _len(v, decimals=2):
     """A length typed into a callout (depth, counterbore or countersink
     size), in the unit TechDraw writes the measured value in."""
     if _inch():
-        return "%.3f" % (v / 25.4)
+        from . import dims
+        t = "%.3f" % (v / 25.4)
+        return dims.drop_leading_zero(t) if dims.no_leading_zero() else t
     return _n(v, decimals)
 
 
@@ -538,6 +575,11 @@ def add_callout(page, view, group, shape=None, used_angles=None, clearance=10.0,
     dim.X, dim.Y = rel   # relative to the view centre, page mm
     set_horizontal_text(dim)
     dim.Label = "Hole %s" % fill_value(dim.FormatSpec, hole.radius * 2)
+    try:
+        from . import dims
+        dims.style_value(dim)          # ASME inch: '.201', no leading zero
+    except Exception:
+        pass
     return dim
 
 

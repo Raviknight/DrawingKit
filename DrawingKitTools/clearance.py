@@ -60,6 +60,19 @@ def dimension_label_box(dim):
     return (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
 
 
+def dimension_line_box(dim, half=0.6):
+    """Thin page rectangle round a straight dimension's line (between its
+    arrows), so a symbol isn't put touching it. None for other kinds."""
+    if dim.Type not in ("Distance", "DistanceX", "DistanceY"):
+        return None
+    from . import annot
+    try:
+        (x0, y0), (x1, y1), _ = annot.dimension_ends(dim)
+    except Exception:
+        return None
+    return (min(x0, x1) - half, min(y0, y1) - half, max(x0, x1) + half, max(y0, y1) + half)
+
+
 def caption_box(view):
     """Page rectangle of the caption TechDraw writes under a section or
     detail view ('SECTION A-A', 'DETAIL B (2 : 1)')."""
@@ -117,6 +130,9 @@ def obstacles(page, exclude=(), views=True):
         try:
             if v.isDerivedFrom("TechDraw::DrawViewDimension"):
                 box = dimension_label_box(v)
+                line = dimension_line_box(v)
+                if line:
+                    out.append(line)
             elif v.isDerivedFrom("TechDraw::DrawViewBalloon"):
                 box = balloon_box(v)
             elif v.isDerivedFrom("TechDraw::DrawViewSymbol"):

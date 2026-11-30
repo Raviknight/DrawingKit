@@ -1983,6 +1983,64 @@ class TestEditDimension(DocTest):
                                 nominal=10.0)
         self.assertEqual(d.FormatSpec, "⌀ ")
 
+    def test_short_dimension_puts_its_text_outside(self):
+        import Part
+        from DrawingKitTools import standards
+        plate = self.doc.addObject("Part::Feature", "Thin")
+        plate.Shape = Part.makeBox(60, 30, 2)
+        self.doc.recompute()
+        page = core.create_page(self.doc, "A4", "Landscape")
+        g = core.add_standard_views(page, [plate], front=FRONT)
+        self.doc.recompute()
+        front = g.Anchor
+        edge = None
+        i = 0
+        while edge is None:
+            e = front.getEdgeByIndex(i)
+            p, q = e.Vertexes[0].Point, e.Vertexes[-1].Point
+            if abs(p.x - q.x) < 1e-6 and abs(abs(p.y - q.y) - 2.0) < 1e-6:
+                edge = "Edge%d" % i
+            i += 1
+        d = self.doc.addObject("TechDraw::DrawViewDimension", "Thick")
+        d.Type = "DistanceY"
+        d.References2D = [(front, edge)]
+        page.addView(d)
+        d.X, d.Y = -40.0, 0.0
+        self.doc.recompute()
+        self.assertFalse(standards.text_outside(d))
+        # 2 mm on paper is too short for '2.0 +0.1 -0.0': the text goes outside
+        self.dims.set_dimension(d, decimals=1, tol="deviation", upper=0.1, lower=0.0)
+        self.assertTrue(standards.text_outside(d))
+        self.assertAlmostEqual(float(d.X), -40.0, places=6)      # beside the same line
+
+    def test_asme_inch_values_have_no_leading_zero(self):
+        from DrawingKitTools import standards, textlayer
+        d = self.dim
+        units = App.ParamGet("User parameter:BaseApp/Preferences/Units")
+        old_units, old_std = units.GetInt("UserSchema", 0), standards.setting()
+        units.SetInt("UserSchema", 3)
+        standards.set_setting("ASME")
+        try:
+            # a length under an inch: written out as '.xxx', following the model
+            raw = float(d.getRawValue())
+            self.dims.set_dimension(d, decimals=3, tol="symmetric", upper=0.005)
+            want = ("%.3f" % (raw / 25.4))
+            want = want[1:] if want.startswith("0.") else want
+            self.assertEqual(d.FormatSpec, want)
+            self.assertEqual(d.FormatSpecOverTolerance, ".005")
+            self.assertEqual(self.dims.read_dimension(d)["decimals"], 3)
+            self.assertFalse(self.dims.is_limits(d))
+            self.assertEqual(textlayer.printed_text(d), want)
+            self.assertEqual(self.dims.drop_leading_zero("-0.014 +0.024 10.05"), "-.014 +.024 10.05")
+            # back to millimetres: TechDraw writes the value again
+            units.SetInt("UserSchema", 0)
+            self.dims.refresh_values(d.InList[0])
+            self.assertFalse(d.Arbitrary)
+            self.assertEqual(d.FormatSpec, "%.3f")
+        finally:
+            units.SetInt("UserSchema", old_units)
+            standards.set_setting(old_std)
+
     def test_fits_with_both_limits_on_one_side(self):
         d = self.dim
         # p6: both above the size
@@ -2898,7 +2956,12 @@ class TestThreads(DocTest):
         f.ThreadType, f.ThreadSize, f.ThreadClass = "ISOMetricFineProfile", "M8x1.0", "6H"
         self.assertEqual(holes.thread_designation(f), "M8x1 - 6H")
         f.ThreadType, f.ThreadSize, f.ThreadClass = "UNC", "1/4", "2B"
-        self.assertEqual(holes.thread_designation(f), "1/4 UNC - 2B")
+        self.assertEqual(holes.thread_designation(f), "1/4-20 UNC-2B")      # ASME B1.1
+        f.ThreadType, f.ThreadSize, f.ThreadClass = "UNF", "#10", "3B"
+        self.assertEqual(holes.thread_designation(f), "#10-32 UNF-3B")
+        f.ThreadPitch = 25.4 / 13
+        f.ThreadType, f.ThreadSize, f.ThreadClass = "UNC", "1/2", "2B"
+        self.assertEqual(holes.thread_designation(f), "1/2-13 UNC-2B")
 
 
 class TestTitleBlockDefaults(DocTest):
@@ -4295,7 +4358,8 @@ class TestHatchByPart(DocTest):
         annot.refresh(annot.attached_to(sec))
         self.assertAlmostEqual(float(sym.X) - x, 10.0, places=6)
 
-    def test_single_part_keeps_techdraw_hatch(self):
+    def test_single_part_hatched_with_lines(self):
+        # TechDraw's own SVG hatch goes into a PDF partly as pictures
         from DrawingKitTools import hatching
         page = core.create_page(self.doc, "A3", "Landscape")
         g = core.add_standard_views(page, [self.box], front=FRONT)
@@ -4303,8 +4367,11 @@ class TestHatchByPart(DocTest):
         sec = core.add_section(page, g.Anchor)
         self.doc.recompute()
         sym, parts = hatching.hatch_by_part(page, sec)
-        self.assertIsNone(sym)
-        self.assertNotEqual(sec.CutSurfaceDisplay, "Hide")
+        self.assertIsNotNone(sym)
+        self.assertEqual(sec.CutSurfaceDisplay, "Hide")
+        (only,) = parts.values()
+        self.assertFalse(only["skip"])
+        self.assertGreater(len(only["segments"]), 3)
 
 
 class TestHatchSameParts(DocTest):

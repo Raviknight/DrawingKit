@@ -1139,7 +1139,10 @@ def keep_clear(sym, page, explicit=False, views=True):
     box = body_box(sym)
     if not box:
         return None
-    obs = clearance.obstacles(page, exclude=[sym], views=views and not explicit)
+    link = getattr(sym, LINK, None)
+    mine = [sym] + ([link] if link is not None and
+                    link.isDerivedFrom("TechDraw::DrawViewDimension") else [])
+    obs = clearance.obstacles(page, exclude=mine, views=views and not explicit)
     if explicit and views:
         # a spot the user clicked may be inside a view's box (they meant it);
         # the nudge off text must not carry it into a view it was clear of
@@ -1495,6 +1498,7 @@ def refresh_page(page):
     try:
         from . import dims
         dims.refresh_limits(page)     # limit dimensions follow the model
+        dims.refresh_values(page)     # and values written out (ASME inch)
     except Exception:
         pass
     try:

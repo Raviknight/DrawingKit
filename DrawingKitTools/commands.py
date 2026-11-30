@@ -728,7 +728,7 @@ class HatchByPart:
         done = run_in_transaction(doc, "DrawingKit hatch by part", work)
         doc.recompute()
         if not done:
-            say("Nothing to do: hatching by part needs a straight section through two or more parts")
+            say("Nothing to do: hatching by part needs a straight, stepped or aligned section that cuts a part")
         else:
             say("; ".join("%s: %d part(s) hatched, %d left uncut" % (
                 s.Label, sum(1 for p in parts.values() if not p["skip"]),
@@ -3834,6 +3834,13 @@ class AlignmentObserver:
                     return
             except Exception as e:
                 App.Console.PrintWarning("DrawingKit views: %s\n" % e)
+            try:
+                from . import dims as dimsmod
+                dimsmod.refresh_values(d)    # values written out follow the model
+                for pg in pages(d):
+                    dimsmod.refresh_limits(pg)
+            except Exception as e:
+                App.Console.PrintWarning("DrawingKit dimension values: %s\n" % e)
             try:
                 fixed = dimrefs.repair(d)
                 if fixed:

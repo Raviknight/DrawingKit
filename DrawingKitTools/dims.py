@@ -29,6 +29,17 @@ def _limits(dim, nominal, upper, lower, dp, after=""):
             "%.*f%s" % (dp, nominal - float(lower), unit))
 
 
+def shown_value(dim):
+    """The measured value in the unit the sheet's values are written in
+    (inches when FreeCAD shows lengths in inches)."""
+    v = float(dim.getRawValue())
+    if not _is_angle(dim):
+        from . import textlayer
+        if textlayer.values_unit() == "in":
+            v /= 25.4
+    return v
+
+
 def _mm(q):
     try:
         return float(q.Value)
@@ -38,7 +49,7 @@ def _mm(q):
 
 def read_dimension(dim):
     """Current settings of a dimension as a plain dict."""
-    spec = dim.FormatSpec or "%.2w"
+    spec = value_spec(dim) or "%.2w"
     if is_limits(dim):
         over_text = dim.FormatSpecOverTolerance or ""
         m_ = re.match(r"\s*[-+]?\d*(?:\.(\d+))?°?", over_text)
@@ -71,6 +82,8 @@ def is_limits(dim):
     """A limit dimension: no value of its own (only text before it, like
     '⌀' or '3X'), the largest and smallest size written out stacked."""
     spec = dim.FormatSpec or ""
+    if getattr(dim, FORMAT_PROP, ""):
+        return False              # a value DrawingKit writes out (ASME inch)
     return bool(dim.Arbitrary) and "%" not in spec and bool(dim.ArbitraryTolerances) and \
         not dim.EqualTolerance
 
@@ -89,9 +102,12 @@ def set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, l
         raise ValueError("Tolerance type must be one of %s" % ", ".join(TOL_TYPES))
     if tol != "none" and abs(float(upper)) < 1e-12 and abs(float(lower)) < 1e-12:
         tol = "none"   # a zero tolerance would print as '± 0.00'
+    if getattr(dim, FORMAT_PROP, ""):
+        setattr(dim, FORMAT_PROP, "")     # written again below from the new spec
+    nz = drop_leading_zero if no_leading_zero() else (lambda s: s)
     if tol == "limits" and not basic:
         if nominal is None:
-            nominal = float(dim.getRawValue())
+            nominal = shown_value(dim)
         dp = int(decimals)
         hi, lo = _limits(dim, nominal, upper, lower, dp, after.rstrip())
         prefix = before.strip()
@@ -107,8 +123,8 @@ def set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, l
         dim.OverTolerance = float(upper)
         dim.UnderTolerance = -float(lower)
         dim.ArbitraryTolerances = True
-        dim.FormatSpecOverTolerance = hi
-        dim.FormatSpecUnderTolerance = lo
+        dim.FormatSpecOverTolerance = nz(hi)
+        dim.FormatSpecUnderTolerance = nz(lo)
         return dim
     num = "%%.%df" % int(decimals)
     if reference:
@@ -133,17 +149,107 @@ def set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, l
         dim.OverTolerance = u
         dim.UnderTolerance = -u
         dim.ArbitraryTolerances = True
-        dim.FormatSpecOverTolerance = "%.*f" % (dp, u)
-        dim.FormatSpecUnderTolerance = "%.*f" % (dp, -u)
+        dim.FormatSpecOverTolerance = nz("%.*f" % (dp, u))
+        dim.FormatSpecUnderTolerance = nz("%.*f" % (dp, -u))
     else:
         u, l_ = float(upper), -float(lower)
         dim.EqualTolerance = False
         dim.OverTolerance = u
         dim.UnderTolerance = l_
         dim.ArbitraryTolerances = True
-        dim.FormatSpecOverTolerance = "%+.*f" % (dp, u)
-        dim.FormatSpecUnderTolerance = "%+.*f" % (dp, l_)
+        dim.FormatSpecOverTolerance = nz("%+.*f" % (dp, u))
+        dim.FormatSpecUnderTolerance = nz("%+.*f" % (dp, l_))
+    style_value(dim)
+    try:
+        # a tolerance can make the text too wide for a short dimension
+        from . import standards
+        if standards.keep_text_clear(dim):
+            standards.fit_text_style(dim)
+    except Exception:
+        pass
     return dim
+
+
+FORMAT_PROP = "DrawingKitFormat"     # the format spec behind a value written out
+_LEAD = re.compile(r"(?<![\d.])0(?=\.\d)")
+
+
+def no_leading_zero():
+    """ASME Y14.5 inch values have no zero before the point ('.500').
+    TechDraw always writes one, so DrawingKit writes such values out."""
+    from . import standards, textlayer
+    return textlayer.values_unit() == "in" and standards.is_asme()
+
+
+def drop_leading_zero(text):
+    """'0.500' -> '.500', '+0.005' -> '+.005', '-0.005' -> '-.005'."""
+    return _LEAD.sub("", text or "")
+
+
+def value_spec(dim):
+    """The format spec a dimension's value goes through, even when DrawingKit
+    writes the value out itself."""
+    return getattr(dim, FORMAT_PROP, "") or dim.FormatSpec or ""
+
+
+def style_value(dim):
+    """Write the value of a dimension on an ASME inch sheet without its
+    leading zero ('.500'), keeping its format spec to write it again when
+    the model changes; back to TechDraw's own value otherwise. Limits,
+    angles and values typed by hand are left alone. True if it changed."""
+    if _is_angle(dim):
+        return False
+    own = FORMAT_PROP in dim.PropertiesList and bool(getattr(dim, FORMAT_PROP, ""))
+    if not own and (dim.Arbitrary or is_limits(dim)):
+        return False
+    spec = value_spec(dim)
+    if "%" not in spec:
+        return False
+    if not no_leading_zero():
+        if not own:
+            return False
+        dim.Arbitrary = False
+        dim.FormatSpec = spec
+        setattr(dim, FORMAT_PROP, "")
+        return True
+    from . import textlayer
+    try:
+        value = float(dim.getRawValue()) / 25.4
+    except Exception:
+        return False
+    text = drop_leading_zero(textlayer._fmt(spec, value))
+    if not own and text == textlayer._fmt(spec, value):
+        return False              # nothing to drop: TechDraw writes it as it is
+    if FORMAT_PROP not in dim.PropertiesList:
+        dim.addProperty("App::PropertyString", FORMAT_PROP, "DrawingKit",
+                        "Format of the value DrawingKit writes out (ASME inch: no "
+                        "leading zero)")
+        dim.setEditorMode(FORMAT_PROP, 2)
+    changed = False
+    if getattr(dim, FORMAT_PROP) != spec:
+        setattr(dim, FORMAT_PROP, spec)
+        changed = True
+    if not dim.Arbitrary:
+        dim.Arbitrary = True
+        changed = True
+    if dim.FormatSpec != text:
+        dim.FormatSpec = text
+        changed = True
+    return changed
+
+
+def refresh_values(doc_or_page):
+    """style_value on every dimension (after a model change). Returns how
+    many changed."""
+    objs = getattr(doc_or_page, "Views", None) or getattr(doc_or_page, "Objects", [])
+    n = 0
+    for d in objs:
+        try:
+            if d.isDerivedFrom("TechDraw::DrawViewDimension") and style_value(d):
+                n += 1
+        except Exception:
+            continue
+    return n
 
 
 def refresh_limits(page):
@@ -155,8 +261,10 @@ def refresh_limits(page):
             if not d.isDerivedFrom("TechDraw::DrawViewDimension") or not is_limits(d):
                 continue
             s = read_dimension(d)
-            hi, lo = _limits(d, float(d.getRawValue()), s["upper"], s["lower"], s["decimals"],
+            hi, lo = _limits(d, shown_value(d), s["upper"], s["lower"], s["decimals"],
                              s["after"])
+            if no_leading_zero():
+                hi, lo = drop_leading_zero(hi), drop_leading_zero(lo)
         except Exception:
             continue
         if d.FormatSpecOverTolerance != hi or d.FormatSpecUnderTolerance != lo:

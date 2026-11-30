@@ -431,13 +431,15 @@ def plan(sec, overrides=None):
     out = {}
     i = 0
     styles = {}         # identical parts (one parts-list item) share a hatch
-    for part, regions in _part_regions_for(sec):
+    cut = list(_part_regions_for(sec))
+    for part, regions in cut:
         ov = overrides.get(part.Name, {})
         if "off" in ov:
             skip = bool(ov["off"])
         else:
-            # shafts, pins, bolts... are drawn whole only when cut lengthwise
-            skip = is_unsectioned(part) and cut_lengthwise(part, sec)
+            # shafts, pins, bolts... are drawn whole only when cut lengthwise,
+            # in an assembly: a shaft drawn on its own is hatched
+            skip = len(cut) > 1 and is_unsectioned(part) and cut_lengthwise(part, sec)
         if skip:
             # where its uncut drawing goes: TechDraw centres a view on the
             # part's box, so the box centre in section-local units
@@ -824,14 +826,15 @@ def clear_cut_surface(sec):
 
 def hatch_by_part(page, sec):
     """Hatch the section part by part (making or updating its hatch
-    symbol). Returns (symbol, plan) or (None, {}) if the section cuts fewer
-    than two parts (TechDraw's own hatch is fine then)."""
+    symbol). Returns (symbol, plan) or (None, {}) if the section cuts
+    nothing. A single part is hatched too: TechDraw's own SVG hatch goes
+    into a PDF partly as pictures, which print speckled; these are lines."""
     if not supported(sec):
         return None, {}         # aligned sections swing pieces round
     sym = existing(sec)
     overrides = annot._params(sym).get("overrides", {}) if sym is not None else {}
     parts = plan(sec, overrides)
-    if len(parts) < 2:
+    if not parts:
         return None, parts
     clear_cut_surface(sec)
     try:

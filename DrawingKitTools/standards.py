@@ -182,6 +182,65 @@ def text_outside(dim):
     return t < lo - 0.5 or t > hi + 0.5
 
 
+ARROW_ROOM = 3.5     # paper mm an arrowhead and a little gap take on each side
+
+
+def _estimated_text(dim, gap, s):
+    """What a straight dimension will print, worked out from its ends (it
+    may not have been recomputed yet): value, then any tolerance."""
+    from . import dims, textlayer
+    spec = dims.value_spec(dim) or "%.2w"
+    value = gap / s
+    if textlayer.values_unit() == "in":
+        value /= 25.4
+    text = textlayer._fmt(spec, value) if "%" in spec else spec
+    if dim.ArbitraryTolerances and not dim.TheoreticalExact:
+        over, under = dim.FormatSpecOverTolerance or "", dim.FormatSpecUnderTolerance or ""
+        if dim.EqualTolerance:
+            text += " ±" + over.lstrip("+±")
+        else:
+            text += " " + max(over, under, key=len)    # the stacked pair is one wide
+    return text
+
+
+def keep_text_clear(dim):
+    """A straight dimension too short for its text (with its tolerance)
+    between the extension lines gets the text outside, beyond the nearer
+    end, as small dimensions are drawn (and its style then follows, see
+    fit_text_style). True if it moved."""
+    if dim.Type not in ("Distance", "DistanceX", "DistanceY") or not dim.References2D:
+        return False
+    from . import annot, core, fonts, clearance
+    try:
+        p0, p1, (ux, uy) = annot.dimension_ends(dim)
+    except Exception:
+        return False
+    view = dim.References2D[0][0]
+    s = core.view_scale(view)
+    cx, cy = core.view_center(view)
+    t0, t1 = p0[0] * ux + p0[1] * uy, p1[0] * ux + p1[1] * uy
+    lo, hi = min(t0, t1), max(t0, t1)
+    gap = hi - lo
+    lx, ly = cx + float(dim.X), cy + float(dim.Y)
+    t = lx * ux + ly * uy
+    if t < lo - 0.5 or t > hi + 0.5:
+        return False                       # outside already
+    try:
+        fs = clearance._dim_font(dim)
+        width = fonts.dimension_text_width(_estimated_text(dim, gap, s), fs,
+                                           fonts.dimension_font(dim))
+    except Exception:
+        return False
+    if width + 2 * ARROW_ROOM <= gap:
+        return False                       # it fits
+    along = abs(ux) >= abs(uy)             # text runs along a horizontal line
+    half = (width / 2.0 if along else fs * 0.7) + ARROW_ROOM
+    new_t = lo - half if t - lo <= hi - t else hi + half
+    dim.X = float(dim.X) + ux * (new_t - t)
+    dim.Y = float(dim.Y) + uy * (new_t - t)
+    return True
+
+
 def fit_text_style(dim):
     """ASME Inlined runs the dimension line through text placed outside
     the extension lines; such a dimension is drawn ASME Referencing (the

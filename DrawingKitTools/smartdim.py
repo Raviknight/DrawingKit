@@ -468,6 +468,7 @@ def add_dimension(page, view, picks, mouse_local, label_page=None):
         spec = dim.FormatSpec or "%.2w"
         if not any(s in spec for s in standards.DIAMETER_SIGNS):
             dim.FormatSpec = standards.diameter_sign() + spec   # across a cylinder: a diameter
+    standards.keep_text_clear(dim)     # too short for its text: text outside
     standards.fit_text_style(dim)      # ASME, text beyond the extension lines
     if t in ("Diameter", "Radius"):
         # text outside the circle: horizontal, on a leader with a shoulder
@@ -476,4 +477,9 @@ def add_dimension(page, view, picks, mouse_local, label_page=None):
         if math.hypot(mouse_local[0] - e.point[0], mouse_local[1] - e.point[1]) > e.radius:
             from . import holes
             holes.set_horizontal_text(dim)
+    try:
+        from . import dims
+        dims.style_value(dim)          # ASME inch: '.500', no leading zero
+    except Exception:
+        pass
     return dim
