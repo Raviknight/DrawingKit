@@ -759,6 +759,12 @@ class TestCutSections(DocTest):
         self.assertEqual((float(sec.X), float(sec.Y)), (tx + 120, ty))  # level with base
         self.assertIn("Up-to-date", sec.State)
         self.assertGreater(len(sec.getVisibleEdges()), 0)
+        # TechDraw centres the drawn cutting line on the origin: it sits
+        # level with the part's middle, not where the click was
+        mid = core.source_shape(self.top.Source).BoundBox.Center
+        n = App.Vector(sec.SectionNormal)
+        o = App.Vector(sec.SectionOrigin)
+        self.assertAlmostEqual(((o - mid) - n * (o - mid).dot(n)).Length, 0.0, places=6)
 
     def test_horizontal_cut_placed_below(self):
         tx, ty = core.view_center(self.top)
@@ -2388,6 +2394,32 @@ class TestPartsList(DocTest):
         for b in balloons:
             bx, by = cx + float(b.X) * s, cy + float(b.Y) * s
             self.assertFalse(x0 < bx < x1 and y0 < by < y1, b.Text)
+
+    def test_balloon_finds_a_thin_washer_and_keeps_off_captions(self):
+        import Part
+        from DrawingKitTools import core as c
+        base = self.doc.addObject("Part::Feature", "Block")
+        base.Shape = Part.makeBox(40, 40, 20)
+        washer = self.doc.addObject("Part::Feature", "Washer")
+        washer.Shape = Part.makeCylinder(8, 0.8, App.Vector(20, 20, 20)).cut(
+            Part.makeCylinder(4, 0.8, App.Vector(20, 20, 20)))
+        top = self.doc.addObject("Part::Feature", "Cap")
+        top.Shape = Part.makeBox(40, 40, 10, App.Vector(0, 0, 20.8))
+        asm = self.doc.addObject("App::Part", "Stack")
+        asm.addObjects([base, washer, top])
+        self.doc.recompute()
+        page = c.create_page(self.doc, "A3", "Landscape")
+        g = c.add_standard_views(page, [asm], front=FRONT)
+        self.doc.recompute()
+        items = self.dr.bom_items([asm])
+        # seen from the front the washer is a 0.8 mm strip between two blocks
+        pt = self.dr.visible_point(g.Anchor, washer, None, items)
+        self.assertIsNotNone(pt)
+        self.assertIs(self.dr.part_at(g.Anchor, pt[0], pt[1], items, tol=1e-3)[1], washer)
+        # a leader never runs over a caption if there is another way
+        cap = (40.0, 0.0, 60.0, 5.0)
+        place = self.dr.balloon_place((50, 20), (30, 10, 70, 60), [], texts=[cap])
+        self.assertFalse(self.dr._crosses_box((50, 20), place, cap))
 
     def test_balloon_places_do_not_overlap(self):
         taken = []

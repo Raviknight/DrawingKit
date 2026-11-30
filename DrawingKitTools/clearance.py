@@ -68,6 +68,8 @@ def caption_box(view):
         text = "SECTION %s-%s" % (view.SectionSymbol, view.SectionSymbol)
     elif view.isDerivedFrom("TechDraw::DrawViewDetail"):
         text = "DETAIL %s (%s)" % (view.Reference, core.scale_text(core.view_scale(view)))
+    if text and (getattr(view, "Caption", "") or "").strip():
+        text = view.Caption           # as written ('SECTION A-A SCALE 2 : 1')
     if not text:
         return None
     try:

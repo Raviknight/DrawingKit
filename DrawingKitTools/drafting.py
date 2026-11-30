@@ -612,26 +612,61 @@ def add_parts_list(page, view, place=None, asme=None):
     return annot._new(page, "bom", "Parts list", p, "free", None, place, (0, 0)), items
 
 
-def part_at(view, px, py, items=None):
-    """The part under a page point (nearest the viewer), or None."""
+def seen_shapes(view, items):
+    """{object name: the part as the view shows it}: in a section, only
+    what the section keeps (the half cut away hides nothing)."""
+    keep = None
+    try:
+        if view.isDerivedFrom("TechDraw::DrawViewSection"):
+            from . import hatching
+            if hatching.supported(view) and not hatching.is_aligned(view):
+                keep = hatching._kept(view)[0]
+    except Exception:
+        keep = None
+    out = {}
+    for it in items:
+        for o in it["objects"]:
+            s = core.shape_of(o)
+            if s is None:
+                continue
+            if keep is not None:
+                try:
+                    k = s.common(keep)
+                    s = k if not k.isNull() and k.Volume > 1e-12 else None
+                except Exception:
+                    pass
+            if s is not None:
+                out[o.Name] = s
+    return out
+
+
+def part_at(view, px, py, items=None, shapes=None, tol=None):
+    """The part under a page point (nearest the viewer), or None. ``tol``
+    (model mm) is how near the line of sight must pass; by default 1.5 mm
+    on paper, for a click."""
     import Part
     shape = core.source_shape(view.Source)
     d, right, up = core.view_axes(view)
     p = core.page_to_model(view, px, py, shape)
     span = shape.BoundBox.DiagonalLength + 10.0
     ray = Part.LineSegment(p + d * span, p - d * span).toShape()
-    tol = 1.5 / core.view_scale(view)
+    tol = 1.5 / core.view_scale(view) if tol is None else tol
+    items = items or bom_items(view.Source)
+    shapes = shapes if shapes is not None else seen_shapes(view, items)
     best = None
-    for it in (items or bom_items(view.Source)):
+    for it in items:
         for o in it["objects"]:
+            s = shapes.get(o.Name)
+            if s is None:
+                continue
             try:
-                dist, pairs, _ = core.shape_of(o).distToShape(ray)
+                dist, pairs, _ = s.distToShape(ray)
             except Exception:
                 continue
             if dist > tol or not pairs:
                 continue
             depth = max(App.Vector(a).dot(d) for a, _b in pairs)
-            if best is None or depth > best[0]:
+            if best is None or depth > best[0] + 1e-6:
                 best = (depth, it, o)
     return (best[1], best[2]) if best else (None, None)
 
@@ -657,40 +692,83 @@ def add_balloon(page, view, origin, place, text):
     return b
 
 
-def visible_point(view, obj, item, items):
-    """A page point on ``obj`` that is visible in the view (for auto balloons)."""
+def _face_samples(face, n=3):
+    """Points spread over a face (not only its middle, which for a ring or
+    a washer is the hole)."""
+    pts = []
+    try:
+        u0, u1, v0, v1 = face.ParameterRange
+        for i in range(n):
+            for j in range(n):
+                u = u0 + (u1 - u0) * (i + 0.5) / n
+                v = v0 + (v1 - v0) * (j + 0.5) / n
+                p = face.valueAt(u, v)
+                if face.isInside(p, 1e-6, True):
+                    pts.append(p)
+    except Exception:
+        pass
+    return pts
+
+
+def visible_point(view, obj, item, items, shapes=None):
+    """A page point on ``obj`` that is visible in the view (for auto
+    balloons): on its cut face in a section, else anywhere it shows,
+    however thin (a washer seen edge on)."""
     shape = core.source_shape(view.Source)
-    cands = []
-    oshape = core.shape_of(obj)
+    shapes = shapes if shapes is not None else seen_shapes(view, items)
+    oshape = shapes.get(obj.Name)
+    if oshape is None:
+        return None
     bb = oshape.BoundBox
-    cands.append(bb.Center)
-    for f in oshape.Faces[:40]:
+    d = core.view_axes(view)[0]
+    cands = []
+    faces = list(oshape.Faces)
+    # faces square to the line of sight first (they show as areas: a cut
+    # face in a section, a washer's flat side), the biggest first
+    def facing(f):
+        try:
+            n = f.normalAt(*f.Surface.parameter(f.CenterOfMass))
+            return abs(n.dot(d))
+        except Exception:
+            return 0.0
+    faces.sort(key=lambda f: (-round(facing(f), 1), -f.Area))
+    for f in faces[:40]:
         try:
             cands.append(f.CenterOfMass)
         except Exception:
             pass
+        cands.extend(_face_samples(f))
+    cands.append(bb.Center)
     for v in oshape.Vertexes[:40]:
-        cands.append(v.Point)
         cands.append(bb.Center + (v.Point - bb.Center) * 0.8)   # just inside a corner
+    for e in oshape.Edges[:40]:
+        try:
+            cands.append(e.valueAt((e.FirstParameter + e.LastParameter) / 2.0))
+        except Exception:
+            pass
     # visible spots on the part; prefer one near the view's edge (short
     # leader) but a little inside the outline, so the dot lands on the part
     x0, y0, x1, y1 = core.view_box(view)
+    strict = 0.02 / max(core.view_scale(view), 1e-9) + 1e-4
     good = []
-    for c in cands[:60]:
+    for c in cands[:200]:
         px, py = core.model_to_page(view, c, shape)
         edge = min(px - x0, x1 - px, py - y0, y1 - py)
         if edge < 0:
             continue
-        it, o = part_at(view, px, py, items)
+        it, o = part_at(view, px, py, items, shapes, tol=strict)
         if o is obj:
             good.append((edge if edge >= 2.0 else 1e6, (px, py)))
-            # nudge points on the outline inwards towards the part's middle
+        if len(good) >= 12:
+            break
     if not good:
         return None
     best = min(good)[1]
     if min(good)[0] >= 1e6:      # only outline points: move 30% towards the centre
         mx, my = core.model_to_page(view, bb.Center, shape)
-        best = (best[0] + (mx - best[0]) * 0.3, best[1] + (my - best[1]) * 0.3)
+        moved = (best[0] + (mx - best[0]) * 0.3, best[1] + (my - best[1]) * 0.3)
+        if part_at(view, moved[0], moved[1], items, shapes, tol=strict)[1] is obj:
+            best = moved
     return best
 
 
@@ -698,10 +776,25 @@ def _hits_box(c, r, b):
     return b[0] - r < c[0] < b[2] + r and b[1] - r < c[1] < b[3] + r
 
 
-def balloon_place(pt, box, taken, gap=12.0, spacing=10.0, avoid=(), area=None):
+def _crosses_box(a, b, box):
+    """True if the segment a-b runs through the rectangle."""
+    x0, y0, x1, y1 = box
+    if (a[0] < x0 and b[0] < x0) or (a[0] > x1 and b[0] > x1) or \
+            (a[1] < y0 and b[1] < y0) or (a[1] > y1 and b[1] > y1):
+        return False
+    for t in [i / 20.0 for i in range(21)]:
+        x, y = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            return True
+    return False
+
+
+def balloon_place(pt, box, taken, gap=12.0, spacing=10.0, avoid=(), area=None, texts=()):
     """Bubble position just outside the view box, on the side nearest
     ``pt`` that has room: clear of other bubbles (``taken``), other views'
-    boxes (``avoid``) and inside the drawing ``area`` if given."""
+    boxes (``avoid``) and inside the drawing ``area`` if given. Neither
+    the bubble nor its leader may run over ``texts`` (captions, dimension
+    texts) if another place will do."""
     x0, y0, x1, y1 = box
     d = {"left": pt[0] - x0, "right": x1 - pt[0], "bottom": pt[1] - y0, "top": y1 - pt[1]}
     r = spacing / 2.0
@@ -712,6 +805,8 @@ def balloon_place(pt, box, taken, gap=12.0, spacing=10.0, avoid=(), area=None):
         if any(_hits_box(c, r, b) for b in avoid):
             return False
         if area is not None and not (area[0] + r < c[0] < area[2] - r and area[1] + r < c[1] < area[3] - r):
+            return False
+        if any(_hits_box(c, r, b) or _crosses_box(pt, c, b) for b in texts):
             return False
         return True
 
@@ -755,17 +850,33 @@ def auto_balloons(page, view):
             avoid.append(title)
     except Exception:
         pass
+    # captions and dimension texts: no bubble or leader over them
+    texts = []
+    try:
+        from . import clearance
+        for v in page.Views:
+            if v.isDerivedFrom("TechDraw::DrawViewDimension"):
+                b = clearance.dimension_label_box(v)
+            elif v.isDerivedFrom("TechDraw::DrawViewPart"):
+                b = clearance.caption_box(v)
+            else:
+                b = None
+            if b:
+                texts.append(b)
+    except Exception:
+        pass
     taken = []
     plan = []
+    shapes = seen_shapes(view, items)
     for it in items:
         pt = None
         for o in it["objects"]:
-            pt = visible_point(view, o, it, items)
+            pt = visible_point(view, o, it, items, shapes)
             if pt:
                 break
         if pt is None:
             continue
-        place = balloon_place(pt, box, taken, avoid=avoid, area=area)
+        place = balloon_place(pt, box, taken, avoid=avoid, area=area, texts=texts)
         taken.append(place)
         plan.append([it, pt, place])
     uncross(plan)

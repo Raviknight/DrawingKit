@@ -807,6 +807,21 @@ def refresh_page(page):
     return n
 
 
+def clear_cut_surface(sec):
+    """No hatch of TechDraw's own on the cut faces, and nothing painted
+    there: the part hatch lies under the section (so the section stays
+    clickable), and with 'Hide' TechDraw fills some cut faces white over it.
+    A fully see-through cut colour shows what is underneath."""
+    vo = getattr(sec, "ViewObject", None)
+    if vo is not None and "CutSurfaceTransparency" in vo.PropertiesList:
+        if sec.CutSurfaceDisplay != "Color":
+            sec.CutSurfaceDisplay = "Color"
+        if vo.CutSurfaceTransparency != 100:
+            vo.CutSurfaceTransparency = 100
+    elif sec.CutSurfaceDisplay != "Hide":
+        sec.CutSurfaceDisplay = "Hide"
+
+
 def hatch_by_part(page, sec):
     """Hatch the section part by part (making or updating its hatch
     symbol). Returns (symbol, plan) or (None, {}) if the section cuts fewer
@@ -818,7 +833,7 @@ def hatch_by_part(page, sec):
     parts = plan(sec, overrides)
     if len(parts) < 2:
         return None, parts
-    sec.CutSurfaceDisplay = "Hide"
+    clear_cut_surface(sec)
     try:
         sync_uncut(page, sec, parts)
     except Exception as e:

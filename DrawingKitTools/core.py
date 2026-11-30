@@ -2094,9 +2094,21 @@ def add_section(page, base, letter=None, direction="Right", origin=None, place=N
     """
     shape = source_shape(base.Source)
     sec = _new_section(page, base, letter)
-    sec.SectionOrigin = origin if origin is not None else shape.BoundBox.Center
     sec.SectionDirection = direction
     sec_dir, sec_x = _section_vectors(base, direction)
+    centre = shape.BoundBox.Center
+    if origin is None:
+        origin = centre
+    else:
+        # TechDraw draws the cutting line centred on the origin, as long as
+        # the view: a point clicked near one end ran the line off the view
+        # (and the sheet). Any point on the cut plane makes the same cut, so
+        # take the one level with the part's middle.
+        n = App.Vector(sec_dir)
+        n.normalize()
+        origin = App.Vector(origin)
+        origin = centre + n * (origin - centre).dot(n)
+    sec.SectionOrigin = origin
     sec.Direction = sec_dir
     sec.SectionNormal = sec_dir
     sec.XDirection = sec_x
