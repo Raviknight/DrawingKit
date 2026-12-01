@@ -57,13 +57,14 @@ class Hole:
         return "Hole(r=%.3f, %s)" % (self.radius, "THRU" if self.through else "depth %.3f" % self.depth)
 
 
-def _is_hole_face(face):
-    """True for a concave (inside) cylindrical face covering >= 180 deg."""
+def _is_hole_face(face, partial=False):
+    """True for a concave (inside) cylindrical face covering >= 180 deg
+    (any part of the way round if ``partial``)."""
     surf = face.Surface
     if surf.TypeId != "Part::GeomCylinder":
         return False
     u0, u1, v0, v1 = face.ParameterRange
-    if u1 - u0 < math.pi - 1e-3:
+    if not partial and u1 - u0 < math.pi - 1e-3:
         return False
     u, v = (u0 + u1) / 2.0, (v0 + v1) / 2.0
     p = face.valueAt(u, v)
@@ -75,11 +76,14 @@ def _is_hole_face(face):
     return n.dot(radial) < 0  # normal points towards the axis: material outside
 
 
-def find_holes(shape):
-    """All round holes in the shape (split cylinder halves merged)."""
+def find_holes(shape, objs=None):
+    """All round holes in the shape (split cylinder halves merged). With
+    ``objs`` (the view's sources), holes from a threaded Hole feature are
+    marked before bores are merged, so a bore behind a thread is not
+    taken for the thread's counterbore."""
     groups = {}
     for face in shape.Faces:
-        if not _is_hole_face(face):
+        if not _is_hole_face(face, partial=True):
             continue
         surf = face.Surface
         axis = App.Vector(surf.Axis)
@@ -101,19 +105,24 @@ def find_holes(shape):
         else:
             groups[key] = [c, axis, surf.Radius, lo, hi, u1 - u0]
     cones = _countersinks(shape)
-    holes = []
+    holes, partials = [], []
     for c, axis, r, lo, hi, turn in groups.values():
         if turn < math.pi + 0.05:
-            continue            # half a cylinder: the round end of a slot, not a hole
+            # part of a cylinder: the round end of a slot, or a spotface cut
+            # through by a flat narrower than it; only ever a counterbore
+            partials.append(Hole(c, axis, r, lo, hi, False))
+            continue
 
         eps = max(0.01, r * 0.05)
-        # probe just past each end near the wall (not on the axis, which may
-        # still be inside a narrower hole below a counterbore)
+        # probe just past each end close inside the wall (not on the axis,
+        # which may still be inside a narrower hole below a counterbore, nor
+        # far from the wall, which may be inside a slightly narrower bore
+        # the hole steps down to)
         side = axis.cross(App.Vector(1, 0, 0))
         if side.Length < 1e-6:
             side = axis.cross(App.Vector(0, 1, 0))
         side.normalize()
-        w = side * (r * 0.9)
+        w = side * (r - min(eps, r * 0.02 + 0.005))
         # a second probe further on: past a drill point's cone (blind holes)
         far = eps + r * 1.2
 
@@ -125,7 +134,12 @@ def find_holes(shape):
         open0 = is_open(lo, -1)
         open1 = is_open(hi, 1)
         holes.append(Hole(c, axis, r, lo, hi, open0 and open1))
-    return _merge_coaxial(holes, cones)
+    if objs:
+        try:
+            attach_threads(holes, objs)
+        except Exception as e:      # thread names are a bonus; never lose the holes
+            App.Console.PrintWarning("DrawingKit threads: %s\n" % e)
+    return _merge_coaxial(holes, cones, partials)
 
 
 def _drill_point(cones, c, axis, r, t, sgn):
@@ -187,36 +201,55 @@ def _ends_on(hole, point, tol=1e-3):
     return any((hole.centre + hole.axis * t - point).Length < tol for t in (hole.t0, hole.t1))
 
 
-def _merge_coaxial(holes, cones):
+def _end_touching(h, other):
+    """'t0' or 't1': the end of ``h`` the coaxial ``other`` meets (or
+    covers, for a bore sunk over its end), or None."""
+    if not _same_line(h.centre, h.axis, other.centre, other.axis):
+        return None
+    off = (other.centre - h.centre).dot(h.axis)
+    o0, o1 = sorted((other.t0 + off, other.t1 + off))
+    if abs(o1 - h.t0) < 1e-3 or (abs(o0 - h.t0) < 1e-3 and o1 <= h.t1 + 1e-3):
+        return "t0"
+    if abs(o0 - h.t1) < 1e-3 or (abs(o1 - h.t1) < 1e-3 and o0 >= h.t0 - 1e-3):
+        return "t1"
+    return None
+
+
+def _merge_coaxial(holes, cones, partials=()):
     """A hole with a wider, blind, coaxial bore at one end is a counterbore
     (or a spotface if shallow); a cone at one end is a countersink. The
     wider bore is folded into the hole instead of being a hole of its own.
+    A spotface a flat cuts through (only part of a cylinder) counts too.
 
     Not folded: a bore more than CBORE_MAX times the hole's diameter (a
-    recess with a port at its centre, not a counterbore), and a cone whose
-    wide end runs into a bore of its own size (the drill point of a deeper
-    hole breaking into a smaller one, not a countersink)."""
+    recess with a port at its centre, not a counterbore); a threaded bore
+    (a thread with a smaller bore behind it, not a counterbore); a bore on
+    a hole whose other end runs on into a further bore (stepped turned
+    bores, each one its own); and a cone whose wide end runs into a bore of
+    its own size (the drill point of a deeper hole breaking into a smaller
+    one, not a countersink)."""
     used = set()
+    everything = list(holes) + list(partials)
     for h in sorted(holes, key=lambda x: x.radius):
         if id(h) in used:
             continue
-        for big in holes:
+        for big in sorted(everything, key=lambda b: b in partials):
             if big is h or id(big) in used or big.radius <= h.radius + TOL or big.through:
                 continue
-            if big.radius > CBORE_MAX * h.radius:
+            if big.radius > CBORE_MAX * h.radius or big.thread:
                 continue
-            if not _same_line(h.centre, h.axis, big.centre, big.axis):
+            end = _end_touching(h, big)
+            if end is None:
                 continue
-            # aligned extents (both canonical along the same axis direction)
-            off = (big.centre - h.centre).dot(h.axis)
-            b0, b1 = big.t0 + off, big.t1 + off
-            if abs(b0 - h.t1) < 1e-3 or abs(b1 - h.t0) < 1e-3 or \
-                    (h.t0 - 1e-3 <= b0 and b1 <= h.t1 + 1e-3 and (abs(b0 - h.t0) < 1e-3 or abs(b1 - h.t1) < 1e-3)):
-                depth = b1 - b0
-                h.cbore = (big.radius * 2, depth)
-                h.spotface = depth < SPOTFACE_RATIO * big.radius * 2
-                used.add(id(big))
-                break
+            other = "t1" if end == "t0" else "t0"
+            if any(o is not h and o is not big and _end_touching(h, o) == other
+                   for o in holes):
+                continue        # a chain of bores: turned, not a counterbore
+            depth = abs(big.t1 - big.t0)
+            h.cbore = (big.radius * 2, depth)
+            h.spotface = depth < SPOTFACE_RATIO * big.radius * 2
+            used.add(id(big))
+            break
         for apex, axis, wide_c, wide_r, narrow_c, narrow_r, ang in cones:
             if wide_r <= h.radius + TOL or not _same_line(h.centre, h.axis, apex, axis):
                 continue
@@ -235,12 +268,7 @@ def holes_seen_end_on(view, shape=None):
     """Holes whose axis points along the view direction (drawn as circles)."""
     shape = shape or core.source_shape(view.Source)
     d, _, _ = core.view_axes(view)
-    found = [h for h in find_holes(shape) if abs(abs(h.axis.dot(d)) - 1.0) < 1e-6]
-    try:
-        attach_threads(found, view.Source)
-    except Exception as e:      # thread names are a bonus; never lose the holes
-        App.Console.PrintWarning("DrawingKit threads: %s\n" % e)
-    return found
+    return [h for h in find_holes(shape, view.Source) if abs(abs(h.axis.dot(d)) - 1.0) < 1e-6]
 
 
 def group_holes(holes):
@@ -294,12 +322,26 @@ def thread_designation(feat):
         size = "%s-%d %s" % (size, tpi, ttype) if tpi else "%s %s" % (size, ttype)
         cls = str(getattr(feat, "ThreadClass", "") or "")
         return "%s-%s" % (size, cls) if cls and cls != "None" else size
+    elif ttype == "BSP":
+        return "G%s" % size.strip()          # ISO 228-1 parallel pipe thread: 'G1/4'
+    elif ttype in ("BSPT", "BSPTr"):
+        return "Rc%s" % size.strip()         # ISO 7-1 taper, internal: 'Rc1/4'
+    elif ttype in ("NPT", "NPTF", "NPS"):
+        # ASME B1.20.1: '1/4-18 NPT'
+        tpi = _PIPE_TPI.get(size.strip())
+        return ("%s-%s %s" % (size.strip(), _n(tpi, 1), ttype)) if tpi else \
+            "%s %s" % (size.strip(), ttype)
     elif ttype not in ("None", ""):
         size = "%s %s" % (ttype, size)
     cls = str(getattr(feat, "ThreadClass", "") or "")
     if cls and cls != "None":
         size = "%s-%s" % (size, cls)
     return size
+
+
+# threads per inch of American pipe threads (ASME B1.20.1)
+_PIPE_TPI = {"1/16": 27, "1/8": 27, "1/4": 18, "3/8": 18, "1/2": 14, "3/4": 14, "1": 11.5,
+             "1 1/4": 11.5, "1 1/2": 11.5, "2": 11.5, "2 1/2": 8, "3": 8, "4": 8}
 
 
 # ISO 261 coarse pitches, for when the Hole feature doesn't say
@@ -623,7 +665,7 @@ def add_callout(page, view, group, shape=None, used_angles=None, clearance=10.0,
     dim.Label = "Hole %s" % fill_value(dim.FormatSpec, hole.radius * 2)
     try:
         from . import dims
-        dims.style_value(dim)          # ASME inch: '.201', no leading zero
+        dims.style_value(dim, hole.radius * 2)    # ASME inch: '.201', no leading zero
     except Exception:
         pass
     return dim

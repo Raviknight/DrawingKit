@@ -416,9 +416,15 @@ def add_weld(page, x, y, params, box=None):
                       avoid="default" if box is None else "explicit")
 
 
+# half the width of each weld symbol (k = 1), drawn about as tall as the text
+_GLYPH_HALF = {"fillet": 1.75, "v": 2.1, "square": 1.2, "bevel": 1.9, "plug": 2.3, "spot": 1.9,
+               "edge": 1.2}
+
+
 def _weld_glyph(sk, kind, cx, base, up, k):
     """Weld symbol standing on the reference line at x = cx; ``up`` = +1 for
     the other side (above), -1 for the arrow side (below)."""
+    k = k * 7.0 / 6.0          # 3.5 tall: as tall as the size text beside it
     h = 3.0 * k * up
     if kind == "fillet":
         sk.poly([(cx - 1.5 * k, base), (cx - 1.5 * k, base + h), (cx + 1.5 * k, base)])
@@ -426,8 +432,8 @@ def _weld_glyph(sk, kind, cx, base, up, k):
         sk.line((cx - 1.8 * k, base + h), (cx, base))
         sk.line((cx, base), (cx + 1.8 * k, base + h))
     elif kind == "square":
-        sk.line((cx - 0.8 * k, base), (cx - 0.8 * k, base + h))
-        sk.line((cx + 0.8 * k, base), (cx + 0.8 * k, base + h))
+        sk.line((cx - 1.0 * k, base), (cx - 1.0 * k, base + h))
+        sk.line((cx + 1.0 * k, base), (cx + 1.0 * k, base + h))
     elif kind == "bevel":
         sk.line((cx - 1.2 * k, base), (cx - 1.2 * k, base + h))
         sk.line((cx - 1.2 * k, base), (cx + 1.6 * k, base + h))
@@ -441,6 +447,18 @@ def _weld_glyph(sk, kind, cx, base, up, k):
         sk.line((cx - 0.8 * k, base + h), (cx + 0.8 * k, base + h))
 
 
+def _weld_text_w(sk, txt):
+    """Width of a weld symbol's size or length text (default text size)."""
+    if not txt:
+        return 0.0
+    from . import fonts
+    try:
+        f = fonts.width_factor(sk.font)
+    except Exception:
+        f = 0.6
+    return len(txt) * annot.gdt.FONT * sk.k * f
+
+
 def draw_weld(sk, anchor, box, p, values):
     """Arrow line from the joint to the reference line; symbol, size and
     length on the arrow side (below) or other side (above); ISO dashed
@@ -448,7 +466,14 @@ def draw_weld(sk, anchor, box, p, values):
     k = sk.k
     ax, ay = anchor
     bx, by = box
-    L = 22.0 * k
+    kind = p.get("type", "fillet")
+    size = values.get("size", p.get("size", ""))
+    length = values.get("length", p.get("length", ""))
+    # room for the size left of the symbol and the length right of it
+    half = _GLYPH_HALF.get(kind, 2.0) * k
+    left_room = half + 1.6 * k + _weld_text_w(sk, size) + 1.5 * k
+    right_room = half + 1.6 * k + _weld_text_w(sk, length) + 1.5 * k
+    L = max(22.0 * k, left_room + right_room)
     right = ax <= bx                   # reference line runs away from the joint
     x_end = bx + L if right else bx - L
     sk.body = (min(bx, x_end), by - 5.0 * k, max(bx, x_end), by + 6.0 * k)
@@ -457,22 +482,22 @@ def draw_weld(sk, anchor, box, p, values):
     annot.draw_arrow(sk, anchor, (bx, by))
     side = p.get("side", "arrow")
     cx = bx + (L * 0.45 if right else -L * 0.45)
+    x_lo = min(bx, x_end)
+    cx = min(max(cx, x_lo + left_room), x_lo + L - right_room)
     if p.get("iso_line", _dashed_default()) and side != "both":
         # dashed line on the side the symbol is NOT on (ISO 2553 system A)
         dy = 1.6 * k if side == "arrow" else -1.6 * k
         sk.line((bx + (2 * k if right else -2 * k), by + dy), (x_end, by + dy), 0.25, dash=True)
     ups = {"arrow": [-1], "other": [1], "both": [-1, 1]}[side]
-    kind = p.get("type", "fillet")
-    size = values.get("size", p.get("size", ""))
-    length = values.get("length", p.get("length", ""))
     for u in ups:
         _weld_glyph(sk, kind, cx, by, u, k)
         ty = by + u * 2.0 * k
         if size:
-            sk.text(cx - 3.0 * k, ty, size, anchor="end" if False else "middle",
+            # left of the symbol, clear of it (ISO 2553 / AWS A2.4)
+            sk.text(cx - half - 1.6 * k, ty, size, anchor="end",
                     editable="size" if u == ups[0] else None)
         if length:
-            sk.text(cx + 3.6 * k, ty, length, anchor="start",
+            sk.text(cx + half + 1.6 * k, ty, length, anchor="start",
                     editable="length" if u == ups[0] else None)
     if p.get("all_around"):
         sk.circle((bx, by), 1.3 * k)
@@ -492,17 +517,32 @@ def draw_weld(sk, anchor, box, p, values):
 # ---------------------------------------------------------------------------
 # Parts list and balloons
 # ---------------------------------------------------------------------------
-def _leaf_parts(objs, out=None):
-    """Solid parts under the given objects (assemblies, App::Part, links)."""
+def is_subassembly(o):
+    """An App::Part (or a link to one) with a part number of its own: a
+    sub-assembly, one item of the parts list (ASME Y14.34)."""
+    src = o.getLinkedObject(True) if hasattr(o, "getLinkedObject") else o
+    return src is not None and src.isDerivedFrom("App::Part") and \
+        bool(_part_number_prop(src) or _part_number_prop(o))
+
+
+def _leaf_parts(objs, out=None, nested=False, subassemblies=True):
+    """Solid parts under the given objects (assemblies, App::Part, links).
+    A sub-assembly below the top (an App::Part with a part number) is one
+    part, unless ``subassemblies`` is False (every part flattened)."""
     out = [] if out is None else out
     for o in objs:
         group = getattr(o, "Group", None)
+        if nested and subassemblies and is_subassembly(o):
+            shp = core.shape_of(o)
+            if shp is not None and shp.Solids:
+                out.append(o)
+                continue
         if o.isDerivedFrom("App::Part") or (group and not hasattr(o, "Tip")
                                              and o.TypeId not in ("PartDesign::Body",)):
             # every child counts, shown or not (a file opened without the GUI
             # reports them all hidden) - except shapes another one is built
             # from, like the inputs of a boolean cut
-            _leaf_parts([g for g in (group or []) if not _consumed(g)], out)
+            _leaf_parts([g for g in (group or []) if not _consumed(g)], out, True, subassemblies)
             continue
         shp = core.shape_of(o)
         if shp is None or not shp.Solids:
@@ -581,13 +621,14 @@ def bom_columns(asme=None):
             [12.0, 12.0, 32.0, 58.0, 38.0], ["item", "qty", "part_no", "description", "material"])
 
 
-def bom_items(objs):
+def bom_items(objs, subassemblies=True):
     """[{'item', 'name', 'part_no', 'description', 'qty', 'material',
     'objects'}] - identical parts (same source or same name and shape)
-    counted together."""
+    counted together. A sub-assembly with a part number is one item
+    (``subassemblies`` False lists its parts instead)."""
     groups = {}
     order = []
-    for o in _leaf_parts(objs):
+    for o in _leaf_parts(objs, subassemblies=subassemblies):
         key = _signature(o)
         if key not in groups:
             groups[key] = []

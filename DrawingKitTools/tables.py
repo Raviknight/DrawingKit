@@ -49,8 +49,10 @@ def draw_table(sk, centre, p, values):
             if r > 0 and p.get("editable"):
                 name = "r%dc%d" % (r - 1, c)
                 txt = values.get(name, txt)
+                if c < len(rows[r - 1]):
+                    rows[r - 1][c] = txt    # kept with the table, even if drawn cut short
             if txt:
-                sk.text(x + w / 2.0, y - ROW_H / 2.0, str(txt), size=FONT, editable=name)
+                _cell_text(sk, x + w / 2.0, y - ROW_H / 2.0, str(txt), w, ROW_H, name)
             x += w
         y -= ROW_H
         if r < len(cells) - 1:
@@ -61,6 +63,53 @@ def draw_table(sk, centre, p, values):
         x += w
         sk.line((x, top_of_grid), (x, ytop - Ht))
     return W, Ht
+
+
+MIN_FONT = 1.8      # smallest a cell's text is shrunk to (at the same scale as FONT)
+
+
+def _text_w(sk, txt, size):
+    from . import fonts
+    try:
+        f = fonts.width_factor(sk.font)
+    except Exception:
+        f = 0.6
+    return len(txt) * size * sk.k * f
+
+
+def _wrap2(txt):
+    """The text in two lines, split at the space nearest its middle."""
+    spaces = [i for i, ch in enumerate(txt) if ch == " "]
+    if not spaces:
+        return None
+    i = min(spaces, key=lambda s: abs(s - len(txt) / 2.0))
+    return txt[:i].rstrip(), txt[i + 1:].lstrip()
+
+
+def _cell_text(sk, cx, cy, txt, w, row_h, name):
+    """A cell's text, kept inside its cell: smaller if too long, then in
+    two lines, then cut short with '…'. A cell in two lines or cut short is
+    not editable in place (TechDraw would write the whole text back into
+    one line): it is edited with the table's own editor."""
+    room = w - 1.2 * sk.k
+    size = FONT
+    if _text_w(sk, txt, size) > room:
+        size = max(MIN_FONT, FONT * room / _text_w(sk, txt, FONT))
+    if _text_w(sk, txt, size) <= room:
+        sk.text(cx, cy, txt, size=size, editable=name)
+        return
+    two = _wrap2(txt)
+    if two:
+        longest = max(two, key=len)
+        size2 = min(FONT, max(MIN_FONT, FONT * room / max(_text_w(sk, longest, FONT), 1e-9)),
+                    row_h / sk.k * 0.38)
+        if _text_w(sk, longest, size2) <= room * 1.02:
+            pitch = size2 * sk.k * 1.25
+            sk.text(cx, cy + pitch / 2.0, two[0], size=size2)
+            sk.text(cx, cy - pitch / 2.0, two[1], size=size2)
+            return
+    n = max(1, int(room / max(_text_w(sk, "x", MIN_FONT), 1e-9)) - 1)
+    sk.text(cx, cy, txt[:n].rstrip() + "…", size=MIN_FONT)
 
 
 def table_size(p):

@@ -5204,3 +5204,153 @@ class TestTitleBlockFieldRoles(DocTest):
         for role in ("title", "drawing_number", "revision_index", "scale", "sheet_number"):
             self.assertEqual(m.get(role), role)
         self.assertFalse(self.fm.needs_review(page))
+
+
+class TestBatch4(DocTest):
+    """Forge batch 4: values before the first recompute, hand-typed text,
+    threads with bores behind, sub-assemblies, long cells, weld text,
+    isometric scale."""
+
+    def test_hand_typed_value_left_alone(self):
+        from DrawingKitTools import dims
+        self.assertTrue(dims.written_out(".500", "%.3f"))
+        self.assertTrue(dims.written_out("⌀.201 THRU", "⌀%.3f THRU"))
+        self.assertFalse(dims.written_out("⌀.201 THRU (SEE NOTE 3)", "⌀%.3f THRU"))
+        page = core.create_page(self.doc, "A4", "Landscape")
+        g = core.add_standard_views(page, [self.box], front=FRONT)
+        self.doc.recompute()
+        d = self.doc.addObject("TechDraw::DrawViewDimension", "Dim")
+        d.Type = "DistanceX"
+        d.References2D = [(g.Anchor, "Edge0")]
+        page.addView(d)
+        d.addProperty("App::PropertyString", dims.FORMAT_PROP, "DrawingKit")
+        setattr(d, dims.FORMAT_PROP, "%.3f")
+        d.Arbitrary = True
+        d.FormatSpec = "SEE NOTE 4"
+        dims.refresh_values(page)
+        self.assertEqual(d.FormatSpec, "SEE NOTE 4")
+        self.assertTrue(d.Arbitrary)
+        self.assertEqual(getattr(d, dims.FORMAT_PROP), "")
+
+    def test_pipe_thread_names(self):
+        from DrawingKitTools import holes
+
+        class F:
+            ThreadClass = "None"
+            ThreadPitch = 0.0
+
+        f = F()
+        f.ThreadType, f.ThreadSize = "BSP", "1/4"
+        self.assertEqual(holes.thread_designation(f), "G1/4")
+        f.ThreadType, f.ThreadSize = "NPT", "1/4"
+        self.assertEqual(holes.thread_designation(f), "1/4-18 NPT")
+
+    def _hole(self, r, t0, t1, through=False, thread=None):
+        from DrawingKitTools import holes
+        h = holes.Hole(App.Vector(0, 0, 0), App.Vector(0, 0, 1), r, t0, t1, through)
+        h.thread = thread
+        return h
+
+    def test_bore_behind_a_thread_is_not_its_counterbore(self):
+        from DrawingKitTools import holes
+        small = self._hole(1.778, 1.0, 8.9)
+        tapped = self._hole(4.95, 8.9, 19.05, thread=("7/16-20 UNF-2B", 8.38))
+        out = holes._merge_coaxial([small, tapped], [])
+        self.assertEqual(len(out), 2)
+        self.assertIsNone(small.cbore)
+
+    def test_stepped_bores_are_each_their_own(self):
+        from DrawingKitTools import holes
+        recess = self._hole(10.0, 0.0, 1.0)
+        bore = self._hole(7.0, 1.0, 32.0, through=True)
+        thread = self._hole(7.5, 32.0, 42.0, thread=("M16x1-6H", 9.0))
+        out = holes._merge_coaxial([recess, bore, thread], [])
+        self.assertEqual(len(out), 3)
+        self.assertIsNone(bore.cbore)
+        # a plain counterbore still is one
+        h = self._hole(3.0, 0.0, 10.0, through=True)
+        cb = self._hole(5.5, 10.0, 16.0)
+        self.assertEqual(holes._merge_coaxial([h, cb], []), [h])
+        self.assertEqual(h.cbore, (11.0, 6.0))
+
+    def test_spotface_cut_through_by_the_sides(self):
+        import Part
+        from DrawingKitTools import holes
+        rib = Part.makeBox(40, 8, 10, App.Vector(-20, -4, 0))
+        rib = rib.cut(Part.makeCylinder(3, 10)).cut(Part.makeCylinder(8, 1, App.Vector(0, 0, 9)))
+        found = holes.find_holes(rib.removeSplitter())
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0].through)
+        self.assertAlmostEqual(found[0].cbore[0], 16.0, places=3)
+        self.assertAlmostEqual(found[0].cbore[1], 1.0, places=3)
+        self.assertTrue(found[0].spotface)
+
+    def test_subassembly_is_one_item(self):
+        import Part
+        from DrawingKitTools import drafting
+        a = self.doc.addObject("Part::Feature", "Plate")
+        a.Shape = Part.makeBox(30, 30, 5)
+        b = self.doc.addObject("Part::Feature", "Post")
+        b.Shape = Part.makeCylinder(3, 20, App.Vector(15, 15, 5))
+        sub = self.doc.addObject("App::Part", "Sub")
+        sub.addObjects([a, b])
+        sub.addProperty("App::PropertyString", "PartNumber", "Part")
+        sub.PartNumber = "ASM-200"
+        pin = self.doc.addObject("Part::Feature", "Pin")
+        pin.Shape = Part.makeCylinder(2, 10, App.Vector(60, 0, 0))
+        top = self.doc.addObject("App::Part", "Top")
+        top.addObjects([sub, pin])
+        top.Placement.Base = App.Vector(100, 0, 0)
+        self.doc.recompute()
+        items = drafting.bom_items([top])
+        self.assertEqual(sorted(i["part_no"] for i in items), ["ASM-200", "Pin"])
+        it = [i for i in items if i["part_no"] == "ASM-200"][0]
+        self.assertEqual((it["qty"], it["material"]), (1, ""))
+        # placed where the assembly shows it
+        self.assertAlmostEqual(core.shape_of(it["objects"][0]).BoundBox.XMin, 100.0, places=6)
+        flat = drafting.bom_items([top], subassemblies=False)
+        self.assertEqual(len(flat), 3)
+
+    def test_long_cell_text_stays_in_its_cell(self):
+        from DrawingKitTools import annot, tables
+        long = "HEX SOCKET HEAD CAP SCREW ISO 4762 M6 X 25 STAINLESS STEEL A4-80"
+        p = {"headers": ["ITEM", "DESCRIPTION"], "widths": [12.0, 40.0],
+             "rows": [["1", long]], "editable": True}
+        sk = annot.Sketch(1.0)
+        tables.draw_table(sk, (100.0, 100.0), p, {})
+        texts = [it for it in sk.items if it[0] == "text" and it[3] not in ("ITEM", "DESCRIPTION", "1")]
+        self.assertTrue(texts)
+        for it in texts:
+            self.assertLessEqual(tables._text_w(sk, it[3], it[4]), 40.0)
+        self.assertEqual(p["rows"][0][1], long)      # the whole text kept with the table
+
+    def test_weld_size_clear_of_the_symbol(self):
+        from DrawingKitTools import annot, drafting
+        sk = annot.Sketch(1.0)
+        drafting.draw_weld(sk, (0.0, 0.0), (10.0, 10.0), {"type": "square", "side": "arrow"},
+                           {"size": "(0.5)"})
+        size = [it for it in sk.items if it[0] == "text" and it[3] == "(0.5)"][0]
+        uprights = [it[1][0] for it in sk.items if it[0] == "line" and
+                    abs(it[1][0] - it[2][0]) < 1e-9 and abs(it[1][1] - it[2][1]) > 1.0]
+        self.assertEqual(len(uprights), 2)            # the square groove's two lines
+        self.assertEqual(size[5], "end")
+        self.assertLess(size[1], min(uprights) - 1.0)
+        # and the text starts after the arrow line's corner
+        self.assertGreater(size[1] - drafting._weld_text_w(sk, "(0.5)"), 10.0)
+
+    def test_isometric_scale(self):
+        self.assertEqual([core.iso_scale(s) for s in (2.0, 4.0, 5.0, 10.0, 20.0)],
+                         [1.0, 2.0, 2.0, 5.0, 10.0])
+        import Part
+        small = self.doc.addObject("Part::Feature", "Small")
+        small.Shape = Part.makeBox(12, 8, 5)
+        self.doc.recompute()
+        page = core.create_page(self.doc, "A3", "Landscape")
+        g = core.add_standard_views(page, [small], isometric=True, front=FRONT)
+        self.doc.recompute()
+        s = float(page.Scale)
+        self.assertGreater(s, 1.0)
+        self.assertFalse([v for v in g.Views if v.Type in core.CORNERS])
+        iso = [v for v in page.Views if v.Label == "Isometric view"]
+        self.assertEqual(len(iso), 1)
+        self.assertAlmostEqual(float(iso[0].Scale), core.iso_scale(s))

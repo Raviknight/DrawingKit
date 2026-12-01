@@ -607,6 +607,15 @@ def shape_of(o):
     except Exception:
         s = None
     if s is not None and not s.isNull() and s.Solids:
+        # a sub-assembly inside a moved App::Part: Part.getShape places it
+        # by its own placement only
+        try:
+            gp = o.getGlobalPlacement()
+            if not gp.isSame(o.Placement, 1e-9):
+                s = s.copy()
+                s.Placement = gp.multiply(o.Placement.inverse()).multiply(s.Placement)
+        except Exception:
+            pass
         return s
     # Part.getShape leaves out children it takes as hidden (in the GUI, a
     # file saved without it has every child hidden): build it ourselves
@@ -763,10 +772,12 @@ def anchor_offset(layout, s):
 GAP = 15.0  # paper mm between the group and the extra views
 
 
-def drawn_extent(view):
+def drawn_extent(view, model_only=False):
     """(x0, y0, x1, y1) of a view's drawn edges, unscaled local, or None
-    if nothing is drawn yet."""
-    bb = None
+    if nothing is drawn yet. ``model_only``: without cosmetic lines and
+    centre lines (TechDraw lists them after the part's own edges), which
+    may run past the outline."""
+    boxes = []
     i = 0
     while i < 20000:
         try:
@@ -774,9 +785,16 @@ def drawn_extent(view):
         except Exception:
             break
         i += 1
-        if e is None:
+        boxes.append(e.BoundBox if e is not None else None)
+    if model_only:
+        extra = len(getattr(view, "CosmeticEdges", []) or []) + \
+            len(getattr(view, "CenterLines", []) or [])
+        if extra:
+            boxes = boxes[:max(0, len(boxes) - extra)]
+    bb = None
+    for b in boxes:
+        if b is None:
             continue
-        b = e.BoundBox
         if bb is None:
             bb = [b.XMin, b.YMin, b.XMax, b.YMax]
         else:
@@ -2033,8 +2051,52 @@ def add_standard_views(page, objs, isometric=False, front=None):
     for t in types[1:]:
         group.addProjection(t)
     apply_plan(page, group, extras, scale, positions)
+    if isometric and scale > 1.0 + 1e-9:
+        try:
+            iso_own_scale(page, group)
+        except Exception as e:
+            App.Console.PrintWarning("DrawingKit: isometric at its own scale: %s\n" % e)
     fill_title_block(page, objs[0])
     return group
+
+
+def iso_scale(scale):
+    """The scale for an isometric beside views drawn at an enlarging
+    ``scale``: the biggest standard scale at most half of it, not under 1:1
+    (a picture, not for measuring: 4:1 -> 2:1, 2:1 -> 1:1)."""
+    want = max(1.0, scale / 2.0)
+    for a, b in STANDARD_SCALES:
+        if a / b <= want + 1e-9:
+            return a / b
+    return 1.0
+
+
+def iso_own_scale(page, group):
+    """The group's isometric (corner) view made a view of its own at
+    iso_scale, where it was, captioned with its scale. An isometric in the
+    group takes the sheet's scale, which at 4:1 or more makes it the biggest
+    thing on the sheet. Returns the new view, or None."""
+    from . import standards
+    corner = [v for v in group.Views if v.Type in CORNERS]
+    if not corner:
+        return None
+    item = corner[0]
+    s = view_scale(group)
+    new = iso_scale(s)
+    if new >= s - 1e-9:
+        return None
+    at = view_center(item)
+    d, x = App.Vector(item.Direction), App.Vector(item.XDirection)
+    objs = list(group.Source)
+    group.removeProjection(item.Type)
+    view = insert_view(page, objs, d, x, at, scale=new, name="Isometric")
+    st = scale_text(new)
+    st = st.replace(":", " : ") if " : " not in st else st
+    try:
+        view.Caption = ("SCALE %s" if standards.current() == "ASME" else "(%s)") % st
+    except Exception:
+        pass
+    return view
 
 
 # Insert view: one view of a chosen orientation, as Onshape's Insert view.
@@ -2518,11 +2580,12 @@ def _outline_offset(view, shape, centre, d, right, up, limit=0.5):
     """The drift measured from the whole outline: centre of what TechDraw
     drew minus the centre of the part's exact extent in the view. Plain
     views only (a section or detail draws less than the whole part); a
-    difference over ``limit`` mm isn't drift, so (0, 0)."""
+    difference over ``limit`` mm isn't drift. None while the view isn't
+    drawn, False where it can't be measured."""
     if view.isDerivedFrom("TechDraw::DrawViewSection") or \
             view.isDerivedFrom("TechDraw::DrawViewDetail"):
-        return (0.0, 0.0)
-    ext = drawn_extent(view)
+        return False
+    ext = drawn_extent(view, model_only=True)
     if ext is None:
         return None
     try:
@@ -2533,12 +2596,13 @@ def _outline_offset(view, shape, centre, d, right, up, limit=0.5):
         moved = moved.transformGeometry(m)
         bb = moved.optimalBoundingBox(False, False)
     except Exception:
-        return (0.0, 0.0)
+        return False
     ox = (ext[0] + ext[2]) / 2.0 - (bb.XMin + bb.XMax) / 2.0
     oy = (ext[1] + ext[3]) / 2.0 - (bb.YMin + bb.YMax) / 2.0
-    if math.hypot(ox, oy) > limit or math.hypot(ox, oy) < 1e-6:
-        return (0.0, 0.0)
-    return (ox, oy)
+    if math.hypot(ox, oy) > limit:
+        return False
+    # under a hundredth is drawing noise (a helix drawn as short lines)
+    return (ox if abs(ox) > 0.01 else 0.0, oy if abs(oy) > 0.01 else 0.0)
 
 
 def view_offset(view, shape=None):
@@ -2558,10 +2622,15 @@ def view_offset(view, shape=None):
         return _OFFSETS[key]
     drawn = _drawn_circles(view)
     centre = shape_centre(shape, d)
+    # TechDraw centres on a bounding box that is exact for a part never
+    # shown in 3D and looser (from the display mesh) once it has been, so
+    # either guess can be off by some hundredths on helical or domed parts:
+    # the outline TechDraw drew settles it
+    outline = _outline_offset(view, shape, centre, d, right, up)
     if not drawn:
-        off = _outline_offset(view, shape, centre, d, right, up)
-        if off is None:
+        if outline is None:
             return 0.0, 0.0                  # not drawn yet: measure next time
+        off = outline or (0.0, 0.0)
         _OFFSETS[key] = off
         return off
     diffs = []
@@ -2583,6 +2652,8 @@ def view_offset(view, shape=None):
         agree = [q for q in diffs if abs(q[0] - mx) < 0.01 and abs(q[1] - my) < 0.01]
         if len(agree) * 2 > len(diffs) and math.hypot(mx, my) > 1e-6:
             off = (mx, my)
+    if outline and math.hypot(outline[0] - off[0], outline[1] - off[1]) > 0.02:
+        off = outline        # the circles missed it (or don't agree): the outline says
     if len(_OFFSETS) > 500:
         _OFFSETS.clear()
     _OFFSETS[key] = off

@@ -192,14 +192,62 @@ def value_spec(dim):
     return getattr(dim, FORMAT_PROP, "") or dim.FormatSpec or ""
 
 
-def style_value(dim):
+_TOKEN = re.compile(r"%([+]?)\.?(\d*)([fwgeFWG])")
+
+
+def written_out(text, spec):
+    """True if ``text`` is ``spec`` with its value written in (as
+    style_value writes it), not text typed over it by hand."""
+    m = _TOKEN.search(spec or "")
+    if not m:
+        return text == spec
+    pat = re.escape(spec[:m.start()]) + r"[-+]?\d*\.?\d*" + re.escape(spec[m.end():])
+    return re.fullmatch(pat, text or "") is not None
+
+
+def _measured(dim):
+    """The dimension's measured value in mm, or None while it has not
+    measured yet (a dimension made by script before its first recompute
+    reads 0)."""
+    try:
+        value = float(dim.getRawValue())
+    except Exception:
+        value = 0.0
+    if abs(value) > 1e-9:
+        return value
+    try:
+        dim.recompute()
+        value = float(dim.getRawValue())
+    except Exception:
+        return None
+    if abs(value) > 1e-9:
+        return value
+    # a real 0 (DistanceX along a vertical edge) has measured two points
+    try:
+        import FreeCAD as App
+        pts = dim.getLinearPoints()
+        if pts and len(pts) >= 2 and (App.Vector(pts[0]) - App.Vector(pts[1])).Length > 1e-9:
+            return 0.0
+    except Exception:
+        pass
+    return None
+
+
+def style_value(dim, value=None):
     """Write the value of a dimension on an ASME inch sheet without its
     leading zero ('.500'), keeping its format spec to write it again when
     the model changes; back to TechDraw's own value otherwise. Limits,
-    angles and values typed by hand are left alone. True if it changed."""
+    angles and values typed by hand are left alone. ``value`` is the size
+    in mm when the caller knows it (else it is measured; a dimension that
+    has not measured yet is left to TechDraw until refresh_values). True if
+    it changed."""
     if _is_angle(dim):
         return False
     own = FORMAT_PROP in dim.PropertiesList and bool(getattr(dim, FORMAT_PROP, ""))
+    if own and dim.Arbitrary and not written_out(dim.FormatSpec, getattr(dim, FORMAT_PROP)):
+        # typed over by hand: the text is the user's now
+        setattr(dim, FORMAT_PROP, "")
+        return True
     if not own and (dim.Arbitrary or is_limits(dim)):
         return False
     spec = value_spec(dim)
@@ -213,10 +261,11 @@ def style_value(dim):
         setattr(dim, FORMAT_PROP, "")
         return True
     from . import textlayer
-    try:
-        value = float(dim.getRawValue()) / 25.4
-    except Exception:
-        return False
+    if value is None:
+        value = _measured(dim)
+        if value is None:
+            return False          # not measured yet: '.000' would be wrong
+    value = float(value) / 25.4
     text = drop_leading_zero(textlayer._fmt(spec, value))
     if not own and text == textlayer._fmt(spec, value):
         return False              # nothing to drop: TechDraw writes it as it is
