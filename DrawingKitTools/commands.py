@@ -1211,6 +1211,160 @@ class DetailView:
                             finish_on_right_click=False)
 
 
+class ExplodedViewDialog(ui.Popover):
+    """Assembly, how far apart, trail lines, scale."""
+
+    last = {"spread": 1.0, "trails": True, "scale": None}
+
+    def __init__(self, asms, page):
+        super().__init__("Exploded view")
+        self.asm = ui.combo([(o.Name, o.Label) for o in asms], asms[0].Name, 170)
+        self.asm.setToolTip("The assembly to draw exploded")
+        self.spread = ui.combo([(0.5, "Close"), (1.0, "Normal"), (1.5, "Wide"), (2.5, "Very wide")],
+                               self.last["spread"], 110)
+        self.spread.setToolTip("How far the parts are moved apart")
+        self.add_row(self.asm, self.spread, stretch=True)
+        items = [(None, "Scale to fit")] + [(core.scale_value(r), "%d:%d" % r)
+                                             for r in core.STANDARD_SCALES]
+        self.scale = ui.combo(items, self.last["scale"], 120)
+        self.scale.setToolTip("Scale to fit: the largest standard scale that fits the biggest "
+                              "free space on the sheet")
+        self.trails = ui.toggle("Trail lines", self.last["trails"],
+                                "Thin chain lines showing the way each part goes")
+        self.add_row(self.scale, self.trails, stretch=True)
+
+    def choice(self):
+        c = {"asm": self.asm.currentData(), "spread": self.spread.currentData(),
+             "scale": self.scale.currentData(), "trails": self.trails.isChecked()}
+        ExplodedViewDialog.last = {k: c[k] for k in ("spread", "trails", "scale")}
+        return c
+
+
+def assemblies(doc):
+    """Top-level objects with two parts or more (what can be exploded)."""
+    from . import explode
+    out = []
+    for o in document_parts(doc):
+        try:
+            if len(explode.parts_of(o)) >= 2:
+                out.append(o)
+        except Exception:
+            pass
+    return out
+
+
+class ExplodedView:
+    def GetResources(self):
+        return {"Pixmap": icon("DrawingKit_ExplodedView.svg"),
+                "MenuText": "Exploded view",
+                "ToolTip": "An isometric view of an assembly with its parts moved apart in the "
+                           "order they go together, with trail lines; balloons on it give the "
+                           "parts list's item numbers. Pick the assembly and click where it "
+                           "goes. Select an exploded view and press it again to spread it "
+                           "more or less, bring it up to date, or remove it."}
+
+    def IsActive(self):
+        return App.ActiveDocument is not None
+
+    def Activated(self):
+        from . import explode
+        doc = App.ActiveDocument
+        sel = [o for o in Gui.Selection.getSelection()
+               if o.isDerivedFrom("TechDraw::DrawViewPart") and explode.is_exploded(o)]
+        if sel:
+            self._edit(doc, sel[0])
+            return
+        asms = assemblies(doc)
+        if not asms:
+            warn("There is no assembly (two parts or more) to explode in this document.")
+            return
+        page = target_page()
+        if page is None:
+            if pages(doc):
+                warn("There are several pages. Select the page (or a view on it) first.")
+                return
+            dlg = SheetDialog(all_sheets(), Gui.getMainWindow())
+            if not (dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()):
+                return
+            size, orient, _, _ = dlg.choice()
+            block = dlg.title_style()
+            page = run_in_transaction(doc, "DrawingKit new sheet",
+                                      lambda: core.create_page(doc, size, orient, style=block))
+            doc.recompute()
+        dlg = ExplodedViewDialog(asms, page)
+        if not dlg.run():
+            return
+        c = dlg.choice()
+        asm = doc.getObject(c["asm"])
+        show_page(page)
+        Gui.updateGui()
+        # the size it will take, worked out on the parts moved apart
+        try:
+            shapes = [core.shape_of(p) for p in explode.parts_of(asm)]
+            ax = explode.auto_axis(shapes)
+            moved = []
+            for s, dist in zip(shapes, explode.plan(shapes, ax, c["spread"])):
+                m = s.copy()
+                m.translate(ax * dist)
+                moved.append(m)
+            import Part
+            whole = Part.makeCompound(moved)
+            d, x = explode.ISO_DIRECTION
+            s = c["scale"] or explode.view_scale_for(page, whole, d, x)
+            w, h = core.projected_extent(whole, d, x)
+        except Exception as e:
+            warn("Can't explode %s: %s" % (asm.Label, e))
+            return
+
+        def place(pt):
+            view = run_in_transaction(
+                doc, "DrawingKit exploded view",
+                lambda: explode.add_exploded_view(page, asm, at=pt, scale=s, spread=c["spread"],
+                                                  trails=c["trails"]))
+            doc.recompute()
+            show_page(page)
+            watch_redraw(page)
+            after_new_views(page, [view])
+            if c["trails"]:
+                QtCore.QTimer.singleShot(1500, lambda: _redraw_trails(view))
+            say("Exploded view of %s at %s. Balloons (Parts list / Balloon) give the parts "
+                "list's numbers." % (asm.Label, core.scale_text(s)))
+
+        _one_click(page, "Click where the exploded view goes (%s)." % core.scale_text(s),
+                   lambda pt: [("rect", pt[0], pt[1], w * s, h * s)], place)
+
+    def _edit(self, doc, view):
+        from . import explode
+        st = explode.settings(explode.container_of(view))
+        spread = float(st.get("spread", 1.0))
+        what = ui.choose("Exploded view", [("more", "Spread more"), ("less", "Spread less"),
+                                           ("update", "Bring up to date"), ("remove", "Remove it")])
+        if not what:
+            return
+        if what == "remove":
+            run_in_transaction(doc, "DrawingKit remove exploded view", lambda: explode.remove(view))
+            doc.recompute()
+            say("Exploded view removed")
+            return
+        new = spread * 1.5 if what == "more" else spread / 1.5 if what == "less" else spread
+        run_in_transaction(doc, "DrawingKit exploded view",
+                           lambda: explode.update(view, spread=new))
+        doc.recompute()
+        QtCore.QTimer.singleShot(1500, lambda: _redraw_trails(view))
+        say("Exploded view %s" % ("brought up to date" if what == "update" else "spread %s" % what))
+
+
+def _redraw_trails(view):
+    """Trail lines again once TechDraw has drawn the view (they are placed
+    on what it drew)."""
+    from . import explode
+    try:
+        explode.draw_trails(view)
+        view.Document.recompute()
+    except Exception as e:
+        App.Console.PrintWarning("DrawingKit trail lines: %s\n" % e)
+
+
 class BreakView:
     def GetResources(self):
         return {"Pixmap": icon("DrawingKit_BreakView.svg"),
@@ -4274,6 +4428,7 @@ COMMANDS = [
     ("DrawingKit_AlignedSection", AlignedSection()),
     ("DrawingKit_DetailView", DetailView()),
     ("DrawingKit_BreakView", BreakView()),
+    ("DrawingKit_ExplodedView", ExplodedView()),
     ("DrawingKit_AuxView", AuxiliaryView()),
     ("DrawingKit_Dimension", SmartDimension()),
     ("DrawingKit_CenterMarks", CenterMarks()),
@@ -4360,7 +4515,7 @@ COMMAND_GROUPS = [
                           "DrawingKit_InsertView", "DrawingKit_ProjectedView", "DrawingKit_Section",
                           "DrawingKit_AlignedSection", "DrawingKit_HatchByPart", "DrawingKit_EditHatch",
                           "DrawingKit_DetailView", "DrawingKit_BreakView",
-                          "DrawingKit_AuxView", "DrawingKit_FitToPage", "DrawingKit_ScaleUp",
+                          "DrawingKit_ExplodedView", "DrawingKit_AuxView", "DrawingKit_FitToPage", "DrawingKit_ScaleUp",
                           "DrawingKit_ScaleDown", "DrawingKit_SetScale", "DrawingKit_HiddenLines",
                           "DrawingKit_SimplifiedGear",
                           "DrawingKit_Phantom", "DrawingKit_Shaded",

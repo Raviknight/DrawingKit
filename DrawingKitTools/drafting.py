@@ -530,7 +530,11 @@ def _leaf_parts(objs, out=None, nested=False, subassemblies=True):
     A sub-assembly below the top (an App::Part with a part number) is one
     part, unless ``subassemblies`` is False (every part flattened)."""
     out = [] if out is None else out
+    from .explode import EXPLODED_OF
     for o in objs:
+        if getattr(o, EXPLODED_OF, None) is not None:
+            out.append(o)        # a part of an exploded view: one item, as the part it stands for
+            continue
         group = getattr(o, "Group", None)
         if nested and subassemblies and is_subassembly(o):
             shp = core.shape_of(o)
@@ -569,6 +573,9 @@ def _signature(o):
     """What makes two parts the same item: the linked source, else a part
     number property, else the name (any trailing number dropped: FreeCAD
     renames a copy 'Pin001', or 'X 3-8' to 'X 3-001') and the shape."""
+    from .explode import EXPLODED_OF
+    if getattr(o, EXPLODED_OF, None) is not None:
+        return _signature(getattr(o, EXPLODED_OF))   # a part of an exploded view
     s = core.shape_of(o)
     bb = s.BoundBox
     dims = sorted([round(bb.XLength, 3), round(bb.YLength, 3), round(bb.ZLength, 3)])
@@ -637,7 +644,8 @@ def bom_items(objs, subassemblies=True):
     out = []
     for n, key in enumerate(order):
         objs_ = groups[key]
-        first = objs_[0]
+        from .explode import original
+        first = original(objs_[0])       # an exploded view's part: the part it stands for
         src = first.getLinkedObject(True) if hasattr(first, "getLinkedObject") else first
         name = _base_name(src.Label)
         out.append({"item": n + 1, "name": name, "part_no": part_number(src, name),

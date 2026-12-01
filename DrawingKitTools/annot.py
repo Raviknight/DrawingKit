@@ -1548,6 +1548,11 @@ def refresh_page(page):
         phantom.refresh_page(page)    # alternate positions follow the model
     except Exception:
         pass
+    try:
+        from . import explode
+        explode.refresh_page(page)    # trail lines follow the parts
+    except Exception:
+        pass
     return refresh(annotations_on(page))
 
 

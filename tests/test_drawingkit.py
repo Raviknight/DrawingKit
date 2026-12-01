@@ -5786,3 +5786,98 @@ class TestForgeBatch5(DocTest):
             Source = [top]
         self.assertEqual(sorted(p.Name for p in hatching.section_parts(Sec)),
                          ["Base", "Inner", "Outer"])
+
+
+class TestExplodedView(DocTest):
+    """Exploded views: parts moved apart in the order they go together."""
+
+    def setUp(self):
+        super().setUp()
+        import Part
+        self.asm = self.doc.addObject("App::Part", "Assembly")
+
+        def add(name, shape):
+            o = self.doc.addObject("Part::Feature", name)
+            o.Shape = shape
+            self.asm.addObject(o)
+            return o
+        plate = Part.makeBox(100, 60, 10)
+        for x in (20, 80):
+            plate = plate.cut(Part.makeCylinder(3.3, 10, App.Vector(x, 30, 0)))
+        self.plate = add("Plate", plate)
+        for i, x in enumerate((20, 80)):
+            sfx = "%03d" % i if i else ""
+            add("Bolt" + sfx, Part.makeCylinder(3, 25, App.Vector(x, 30, -8)).fuse(
+                Part.makeCylinder(5, 4, App.Vector(x, 30, 12))))
+            add("Washer" + sfx, Part.makeCylinder(6, 2, App.Vector(x, 30, 10)).cut(
+                Part.makeCylinder(3.2, 2, App.Vector(x, 30, 10))))
+            add("Nut" + sfx, Part.makeCylinder(5, 5, App.Vector(x, 30, -6)).cut(
+                Part.makeCylinder(3, 5, App.Vector(x, 30, -6))))
+        self.doc.recompute()
+        self.page = core.create_page(self.doc, "A3", "Landscape")
+
+    def test_parts_come_off_in_order(self):
+        from DrawingKitTools import explode
+        parts = explode.parts_of(self.asm)
+        shapes = [core.shape_of(p) for p in parts]
+        ax = explode.auto_axis(shapes)
+        self.assertAlmostEqual(abs(ax.z), 1.0)                 # the bolts' axis
+        d = dict(zip([p.Name for p in parts], explode.plan(shapes, ax)))
+        self.assertEqual(d["Plate"], 0.0)                      # the biggest part stays
+        self.assertGreater(d["Washer"], 0.0)
+        self.assertGreater(d["Bolt"], d["Washer"])            # the washer comes off first
+        self.assertLess(d["Nut"], 0.0)                         # the nut drops below
+        # the bolt lifts clear of the washer: its foot above the washer's top
+        self.assertGreater(-8 + d["Bolt"], 12 + d["Washer"])
+
+    def test_view_parts_list_and_update(self):
+        import Part
+        from DrawingKitTools import drafting, explode
+        v = explode.add_exploded_view(self.page, self.asm)
+        self.doc.recompute()
+        self.assertTrue(explode.is_exploded(v))
+        self.assertEqual(v.TypeId, "TechDraw::DrawViewPart")   # never a projection group
+        self.assertEqual(sorted(o.Name for o in self.asm.Group),
+                         sorted(["Plate", "Bolt", "Washer", "Nut", "Bolt001", "Washer001", "Nut001"]))
+        mine = [(i["item"], i["name"], i["qty"]) for i in drafting.bom_items(v.Source)]
+        theirs = [(i["item"], i["name"], i["qty"]) for i in drafting.bom_items([self.asm])]
+        self.assertEqual(mine, theirs)
+        self.assertEqual(mine[0], (1, "Plate", 1))
+        # each link sits where its part is, moved by its distance
+        c = explode.container_of(v)
+        offs = explode.offsets(c)
+        for link in c.Group:
+            part = explode.original(link)
+            want = core.shape_of(part).BoundBox.Center + offs[part.Name]
+            self.assertLess((Part.getShape(link).BoundBox.Center - want).Length, 1e-6, link.Label)
+        self.assertEqual(len(explode.trail_segments(v)), 6)     # every part but the plate
+        before = offs["Bolt"].z
+        explode.update(v, spread=2.0)
+        self.assertGreater(explode.offsets(c)["Bolt"].z, before)
+        explode.move_part(v, self.doc.getObject("Nut"), App.Vector(0, 0, -10))
+        self.assertAlmostEqual(explode.offsets(c)["Nut"].z - explode.offsets(c)["Nut001"].z, -10.0)
+        name = c.Name
+        explode.remove(v)
+        self.assertIsNone(self.doc.getObject(name))
+        self.assertEqual(len(self.asm.Group), 7)
+
+    def test_sub_assembly_moves_as_one_item(self):
+        import Part
+        from DrawingKitTools import drafting, explode
+        sub = self.doc.addObject("App::Part", "Sub")
+        sub.addProperty("App::PropertyString", "PartNumber")
+        sub.PartNumber = "SUB-1"
+        a = self.doc.addObject("Part::Feature", "Pin")
+        a.Shape = Part.makeCylinder(2, 30, App.Vector(50, 30, 10))
+        b = self.doc.addObject("Part::Feature", "Cap")
+        b.Shape = Part.makeCylinder(5, 3, App.Vector(50, 30, 40))
+        sub.addObject(a)
+        sub.addObject(b)
+        self.asm.addObject(sub)
+        self.doc.recompute()
+        v = explode.add_exploded_view(self.page, self.asm)
+        self.doc.recompute()
+        names = [i["name"] for i in drafting.bom_items(v.Source)]
+        self.assertEqual(names, [i["name"] for i in drafting.bom_items([self.asm])])
+        self.assertIn("Sub", names)
+        self.assertNotIn("Pin", names)
