@@ -669,6 +669,64 @@ class TestInsertView(DocTest):
         self.assertEqual(sorted(v.Name for v in extras), sorted([iso.Name, own.Name]))
 
 
+class TestDrawingProperties(DocTest):
+    def setUp(self):
+        super().setUp()
+        from DrawingKitTools import props
+        self.props = props
+        self.groups = [props.PREFS, props.TD_DIMS, "User parameter:BaseApp/Preferences/Mod/TechDraw/Labels"]
+        self.saved = [self._snap(g) for g in self.groups]
+
+    @staticmethod
+    def _snap(path):
+        g = App.ParamGet(path)
+        return {kind: {k: getattr(g, "Get" + kind)(k) for k in getattr(g, "Get%ss" % kind)()}
+                for kind in ("Float", "Int", "Bool", "String")}
+
+    def tearDown(self):
+        # the preferences exactly as they were (other tests read them)
+        for path, snap in zip(self.groups, self.saved):
+            g = App.ParamGet(path)
+            for kind, vals in snap.items():
+                for k in getattr(g, "Get%ss" % kind)():
+                    if k not in vals:
+                        getattr(g, "Rem" + kind)(k)
+                for k, v in vals.items():
+                    getattr(g, "Set" + kind)(k, v)
+        super().tearDown()
+
+    def test_apply_to_a_sheet_and_keep_for_new_items(self):
+        from DrawingKitTools import annot, lineweights
+        page = core.create_page(self.doc, "A3", "Landscape")
+        note = annot.add_note(page, (60, 60), ["NOTE"])
+        s = dict(self.props.current(page), projection="Third angle", decimals=3, text_size=5.0,
+                 thick=0.7, thin=0.35, dim_size=5.0, arrow_style=1, hidden_new=True)
+        self.props.apply_page(page, s)
+        self.assertEqual(page.ProjectionType, "Third angle")
+        self.assertEqual(annot.text_style(note)[0], 5.0)
+        self.assertEqual(lineweights.weights(), (0.7, 0.35))
+        td = App.ParamGet(self.props.TD_DIMS)
+        self.assertEqual((td.GetBool("UseGlobalDecimals", True), td.GetInt("AltDecimals", 0)), (False, 3))
+        self.assertEqual(td.GetInt("ArrowStyle", 0), 1)
+        self.assertEqual(annot.default_size(), 5.0)
+        kept = self.props.stored(page)
+        self.assertEqual((kept["decimals"], kept["projection"]), (3, "Third angle"))
+        # a new view gets hidden lines
+        d, x = core.orientation("Front")
+        v = core.insert_view(page, [self.box], d, x, (150, 150))
+        self.props.new_views([v])
+        self.assertTrue(core.has_hidden_lines([v]))
+
+    def test_file_round_trip(self):
+        import tempfile
+        s = dict(self.props.current(), decimals=1, font="osifont", bogus=1)
+        path = os.path.join(tempfile.mkdtemp(), "p.json")
+        self.props.save_file(s, path)
+        back = self.props.load_file(path)
+        self.assertEqual((back["decimals"], back["font"]), (1, "osifont"))
+        self.assertNotIn("bogus", back)
+
+
 class TestSectionProjection(DocTest):
     """A section is oriented like the projected view on its side: first angle
     as TechDraw does it, third angle (ASME) seen from the side it sits on."""

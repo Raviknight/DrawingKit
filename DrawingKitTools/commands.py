@@ -194,6 +194,43 @@ def watch_redraw(page):
     RedrawWatcher(page)
 
 
+def after_new_views(page, views, tries=40, every_ms=250):
+    """Drawing properties for new views: hidden lines at once; centre marks
+    once TechDraw has drawn them (marks go only on holes drawn as seen)."""
+    from . import props
+    views = [v for v in views if v is not None]
+    try:
+        marks = props.new_views(views)
+    except Exception as e:
+        App.Console.PrintWarning("DrawingKit new views: %s\n" % e)
+        return
+    if not marks or not views:
+        return
+    names = [(v.Document.Name, v.Name) for v in views]
+    left = [tries]
+
+    def look():
+        left[0] -= 1
+        objs = []
+        for dn, vn in names:
+            d = App.getDocument(dn) if dn in App.listDocuments() else None
+            o = d.getObject(vn) if d is not None else None
+            if o is not None:
+                objs.append(o)
+        drawn = all(o.getVisibleEdges() for o in objs) if objs else True
+        if not drawn and left[0] > 0:
+            QtCore.QTimer.singleShot(every_ms, look)
+            return
+        for o in objs:
+            try:
+                core.add_center_marks(o)
+            except Exception as e:
+                App.Console.PrintWarning("DrawingKit centre marks: %s\n" % e)
+        if objs:
+            objs[0].Document.recompute()
+    QtCore.QTimer.singleShot(every_ms, look)
+
+
 def run_in_transaction(doc, name, func):
     doc.openTransaction(name)
     try:
@@ -309,6 +346,8 @@ class NewSheet:
         doc.recompute()
         show_page(page)
         watch_redraw(page)
+        if add_views and parts:
+            after_new_views(page, core.part_views(page))
         msg = "%s %s sheet created" % (size, orient.lower())
         if add_views and parts:
             msg += ", views at %s" % core.scale_text(page.Scale)
@@ -351,11 +390,12 @@ class StandardViews:
             iso = ask_isometric()
             if iso is None:
                 return
-        run_in_transaction(doc, "DrawingKit standard views",
-                           lambda: core.add_standard_views(page, parts, iso))
+        group = run_in_transaction(doc, "DrawingKit standard views",
+                                   lambda: core.add_standard_views(page, parts, iso))
         doc.recompute()
         show_page(page)
         watch_redraw(page)
+        after_new_views(page, list(group.Views))
         say("Standard views added at %s" % core.scale_text(page.Scale))
 
 
@@ -879,6 +919,7 @@ class ProjectedView:
             else:
                 doc.recompute()
                 watch_redraw(page)
+                after_new_views(page, [view])
                 say("%s added" % view.Label)
             # keep going from the same base view until Esc
             QtCore.QTimer.singleShot(0, lambda: self._pick(page, base))
@@ -1028,6 +1069,7 @@ class InsertView:
             doc.recompute()
             show_page(page)
             watch_redraw(page)
+            after_new_views(page, [view])
             say("%s view of %s at %s%s" % (name, objs[0].Label, core.scale_text(s),
                                           "; click round it for projected views, Esc to stop"
                                           if c["project"] else ""))
@@ -3838,7 +3880,222 @@ class LineWeights:
             % (a, b, n))
 
 
+class PropertiesDialog(QtWidgets.QDialog):
+    """Drawing properties in tabs (as Onshape's panel): standard and units,
+    dimensions, text, views and lines; load from or save to a file."""
+
+    def __init__(self, page, settings, parent=None):
+        from . import lineweights, props, standards
+        super().__init__(parent or Gui.getMainWindow())
+        self.setWindowTitle("Drawing properties - %s" % page.Label)
+        self.props = props
+        lay = QtWidgets.QVBoxLayout(self)
+        tabs = QtWidgets.QTabWidget()
+        lay.addWidget(tabs)
+
+        def tab(name):
+            w = QtWidgets.QWidget()
+            f = QtWidgets.QFormLayout(w)
+            tabs.addTab(w, name)
+            return f
+
+        def spin(value, lo, hi, step=0.05, dec=2, suffix=" mm"):
+            b = QtWidgets.QDoubleSpinBox()
+            b.setRange(lo, hi)
+            b.setDecimals(dec)
+            b.setSingleStep(step)
+            b.setSuffix(suffix)
+            b.setValue(float(value))
+            return b
+
+        def row(*ws):
+            h = QtWidgets.QHBoxLayout()
+            for w in ws:
+                h.addWidget(QtWidgets.QLabel(w) if isinstance(w, str) else w)
+            h.addStretch(1)
+            return h
+
+        s = settings
+        f = tab("Standard and units")
+        self.standard = ui.combo(standards.CHOICES, s["standard"], 210)
+        f.addRow("Drawing standard", self.standard)
+        self.projection = ui.combo([("First angle", "First angle (ISO)"),
+                                    ("Third angle", "Third angle (ASME)")], s["projection"], 210)
+        f.addRow("Projection", self.projection)
+        self.decimals = QtWidgets.QSpinBox()
+        self.decimals.setRange(0, 5)
+        self.decimals.setValue(int(s["decimals"]))
+        f.addRow("Decimals (new dimensions)", self.decimals)
+        self.units = QtWidgets.QCheckBox("Show units after values (mm, in)")
+        self.units.setChecked(bool(s["show_units"]))
+        f.addRow("", self.units)
+        f.addRow(QtWidgets.QLabel("ASME inch values drop the leading zero (.50) by themselves."))
+
+        f = tab("Dimensions")
+        self.dim_size = spin(s["dim_size"], 1.0, 20.0, 0.5, 2)
+        f.addRow("Text height", self.dim_size)
+        self.arrow_size = spin(s["arrow_size"], 0.5, 20.0, 0.5, 2)
+        f.addRow("Arrowhead size", self.arrow_size)
+        self.arrow_style = ui.combo(list(enumerate(props.ARROW_STYLES)), int(s["arrow_style"]), 170)
+        f.addRow("Arrowhead", self.arrow_style)
+        note = QtWidgets.QLabel("Text gap and extension line lengths are fixed by TechDraw; "
+                                "precision is on the first tab.")
+        note.setWordWrap(True)
+        f.addRow(note)
+
+        f = tab("Text")
+        self.text = ui.TextStyleRow(s["text_size"], s["font"])
+        f.addRow("Notes, symbols, frames, tables", row(*self.text.widgets()[1:]))
+        f.addRow(QtWidgets.QLabel("The font is the drawing font: dimensions and the title "
+                                  "block of new sheets use it too."))
+        self.caption = ui.TextStyleRow(s["caption_size"], s["caption_font"])
+        f.addRow("View captions (SECTION A-A)", row(*self.caption.widgets()[1:]))
+
+        f = tab("Views and lines")
+        self.preset = ui.combo([(-1, "Own")] + [(i, n) for i, (n, _a, _b) in
+                                                enumerate(lineweights.PRESETS)], -1, 220)
+        self.thick = spin(s["thick"], 0.05, 3.0, 0.05, 2)
+        self.thin = spin(s["thin"], 0.05, 3.0, 0.05, 2)
+
+        def pick(_i=None):
+            i = self.preset.currentData()
+            if i is not None and i >= 0:
+                _n, a, b = lineweights.PRESETS[i]
+                self.thick.setValue(a)
+                self.thin.setValue(b)
+        self.preset.currentIndexChanged.connect(pick)
+        f.addRow("Line weights", self.preset)
+        f.addRow("Thick (visible outlines)", self.thick)
+        f.addRow("Thin (hidden, centre, dimensions)", self.thin)
+        self.hidden_new = QtWidgets.QCheckBox("Hidden lines on new views")
+        self.hidden_new.setChecked(bool(s["hidden_new"]))
+        self.marks_new = QtWidgets.QCheckBox("Centre marks and centre lines on new views")
+        self.marks_new.setChecked(bool(s["marks_new"]))
+        f.addRow("", self.hidden_new)
+        f.addRow("", self.marks_new)
+
+        btns = QtWidgets.QHBoxLayout()
+        load = QtWidgets.QPushButton("Load from file...")
+        load.setToolTip("Fill this box from a properties file (e.g. the company's)")
+        load.clicked.connect(self.load)
+        save = QtWidgets.QPushButton("Save to file...")
+        save.setToolTip("Save these settings for other drawings or the whole team")
+        save.clicked.connect(self.save)
+        btns.addWidget(load)
+        btns.addWidget(save)
+        btns.addStretch(1)
+        box = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok
+                                         | QtWidgets.QDialogButtonBox.Cancel)
+        box.button(QtWidgets.QDialogButtonBox.Ok).setText("Apply to this sheet")
+        box.accepted.connect(self.accept)
+        box.rejected.connect(self.reject)
+        btns.addWidget(box)
+        lay.addLayout(btns)
+        foot = QtWidgets.QLabel("Applying changes everything on this sheet and makes these "
+                                "the settings new sheets, views, dimensions and notes start with.")
+        foot.setWordWrap(True)
+        lay.addWidget(foot)
+
+    def values(self):
+        tsize, tfont = self.text.value()
+        csize, cfont = self.caption.value()
+        return {"standard": self.standard.currentData(),
+                "projection": self.projection.currentData(),
+                "decimals": self.decimals.value(), "show_units": self.units.isChecked(),
+                "dim_size": self.dim_size.value(), "arrow_size": self.arrow_size.value(),
+                "arrow_style": self.arrow_style.currentData(),
+                "text_size": tsize, "font": tfont,
+                "caption_size": csize, "caption_font": cfont,
+                "thick": self.thick.value(), "thin": self.thin.value(),
+                "hidden_new": self.hidden_new.isChecked(), "marks_new": self.marks_new.isChecked()}
+
+    def fill(self, s):
+        if "standard" in s:
+            self.standard.setCurrentIndex(max(0, self.standard.findData(s["standard"])))
+        if "projection" in s:
+            self.projection.setCurrentIndex(max(0, self.projection.findData(s["projection"])))
+        if "decimals" in s:
+            self.decimals.setValue(int(s["decimals"]))
+        if "show_units" in s:
+            self.units.setChecked(bool(s["show_units"]))
+        for key, w in (("dim_size", self.dim_size), ("arrow_size", self.arrow_size),
+                       ("thick", self.thick), ("thin", self.thin)):
+            if s.get(key):
+                w.setValue(float(s[key]))
+        if "arrow_style" in s:
+            self.arrow_style.setCurrentIndex(max(0, self.arrow_style.findData(int(s["arrow_style"]))))
+        for (ks, kf), row in ((("text_size", "font"), self.text),
+                              (("caption_size", "caption_font"), self.caption)):
+            if s.get(ks):
+                row.size.setEditText("%g" % float(s[ks]))
+            if s.get(kf):
+                row.font.setCurrentFont(QtGui.QFont(s[kf]))
+                row._font0, row._shown0 = s[kf], row.font.currentFont().family()
+        if "hidden_new" in s:
+            self.hidden_new.setChecked(bool(s["hidden_new"]))
+        if "marks_new" in s:
+            self.marks_new.setChecked(bool(s["marks_new"]))
+
+    def load(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Drawing properties file", "",
+                                                        "DrawingKit properties (*.json)")
+        if not path:
+            return
+        try:
+            self.fill(self.props.load_file(path))
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "Drawing properties", "Can't read %s: %s" % (path, e))
+
+    def save(self):
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Drawing properties file",
+            os.path.join(os.path.expanduser("~"), "drawingkit_properties.json"),
+            "DrawingKit properties (*.json)")
+        if path:
+            self.props.save_file(self.values(), path)
+            say("Drawing properties saved to %s" % path)
+
+
+class DrawingProperties:
+    def GetResources(self):
+        return {"Pixmap": icon("DrawingKit_Properties.svg"),
+                "MenuText": "Drawing properties...",
+                "ToolTip": "All of the drawing's settings in one box: standard, projection, "
+                           "precision, dimension text and arrowheads, note and caption text, "
+                           "line weights and what new views get. Applies them to the whole "
+                           "sheet and keeps them for new items; save them to a file for the team."}
+
+    def IsActive(self):
+        return App.ActiveDocument is not None and bool(pages(App.ActiveDocument))
+
+    def Activated(self):
+        from . import props
+        page = target_page()
+        if page is None:
+            warn("Select the page (or a view on it) first.")
+            return
+        s = props.clean(props.stored(page), props.current(page))
+        dlg = PropertiesDialog(page, s)
+        if not (dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()):
+            return
+        values = dlg.values()
+        doc = page.Document
+        n = run_in_transaction(doc, "DrawingKit drawing properties",
+                               lambda: props.apply_page(page, values))
+        doc.recompute()
+        say("Drawing properties applied to %s (%d change(s)); new items follow them"
+            % (page.Label, n))
+        try:
+            clash = core.annotation_clashes(page)
+        except Exception:
+            clash = None
+        if clash:
+            warn("With the new sizes some notes or symbols overlap views or each other. "
+                 "Fit to page makes room, or drag them clear.")
+
+
 COMMANDS = [
+    ("DrawingKit_Properties", DrawingProperties()),
     ("DrawingKit_NewSheet", NewSheet()),
     ("DrawingKit_LineWeights", LineWeights()),
     ("DrawingKit_Table", Table()),
@@ -3930,7 +4187,8 @@ SETTINGS_COMMANDS = ["DrawingKit_ButtonsInTechDraw"]
 
 # toolbars in the DrawingKit workbench
 COMMAND_GROUPS = [
-    ("DrawingKit views", ["DrawingKit_NewSheet", "DrawingKit_Standard", "DrawingKit_StandardViews",
+    ("DrawingKit views", ["DrawingKit_NewSheet", "DrawingKit_Properties", "DrawingKit_Standard",
+                          "DrawingKit_StandardViews",
                           "DrawingKit_InsertView", "DrawingKit_ProjectedView", "DrawingKit_Section",
                           "DrawingKit_AlignedSection", "DrawingKit_HatchByPart", "DrawingKit_EditHatch",
                           "DrawingKit_DetailView",
