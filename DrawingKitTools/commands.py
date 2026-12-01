@@ -1211,6 +1211,81 @@ class DetailView:
                             finish_on_right_click=False)
 
 
+class BreakView:
+    def GetResources(self):
+        return {"Pixmap": icon("DrawingKit_BreakView.svg"),
+                "MenuText": "Break view",
+                "ToolTip": "For long parts: click a view at the start and at the end of the "
+                           "stretch to leave out. The two pieces are drawn a small gap apart "
+                           "with break lines; dimensions across the break keep the true "
+                           "length. Views of the same group that run along the same length "
+                           "are broken too, so they still line up. Click again on a broken "
+                           "view to add another break."}
+
+    def IsActive(self):
+        return App.ActiveDocument is not None and bool(pages(App.ActiveDocument))
+
+    def Activated(self):
+        from . import interact, breakview
+        page = target_page()
+        if page is None:
+            warn("Open the page (or select a view on it) first.")
+            return
+        show_page(page)
+        Gui.updateGui()
+        Gui.Selection.clearSelection()
+        state = {}
+
+        def across(p, q, box):
+            """A break line through p, across the way p -> q runs."""
+            x0, y0, x1, y1 = box
+            if abs(q[0] - p[0]) >= abs(q[1] - p[1]):
+                return ("line", [(p[0], y0 - 3.0), (p[0], y1 + 3.0)])
+            return ("line", [(x0 - 3.0, p[1]), (x1 + 3.0, p[1])])
+
+        def on_move(pt, points):
+            if not points or "view" not in state:
+                return [("line", [(pt[0], pt[1] - 4), (pt[0], pt[1] + 4)])]
+            p = points[0]
+            box = core.view_box(state["view"])
+            return [across(p, pt, box), across(pt, p, box), ("line", [p, pt])]
+
+        def on_click(pt, points):
+            if len(points) == 1:
+                v = interact._view_under(page, pt[0], pt[1], margin=0.0)
+                if not breakview.can_break(v):
+                    points.pop()
+                    say("Click on a view of the part (not a section or detail)")
+                    return False
+                state["view"] = v
+                return False
+            return True
+
+        def on_done(points):
+            if len(points) < 2:
+                return
+            doc = page.Document
+            try:
+                broken, lost, made = run_in_transaction(
+                    doc, "DrawingKit break view",
+                    lambda: breakview.add_break(page, state["view"], points[0], points[1]))
+            except ValueError as e:
+                warn(str(e))
+                return
+            doc.recompute()
+            after_new_views(page, made)          # DrawingKit's centre marks again
+            watch_redraw(page)
+            msg = "Break added to %s" % ", ".join(v.Label for v in broken)
+            if lost:
+                msg += "; %d dimension(s) on the part taken out were removed" % len(lost)
+            say(msg)
+
+        interact.PagePicker(page, "DrawingKit: click where the part to leave out starts, then "
+                                  "where it ends (Esc to cancel)",
+                            on_move=on_move, on_click=on_click, on_done=on_done,
+                            finish_on_right_click=False)
+
+
 class HoleCallout:
     def GetResources(self):
         return {"Pixmap": icon("DrawingKit_HoleCallout.svg"),
@@ -4198,6 +4273,7 @@ COMMANDS = [
     ("DrawingKit_Section", Section()),
     ("DrawingKit_AlignedSection", AlignedSection()),
     ("DrawingKit_DetailView", DetailView()),
+    ("DrawingKit_BreakView", BreakView()),
     ("DrawingKit_AuxView", AuxiliaryView()),
     ("DrawingKit_Dimension", SmartDimension()),
     ("DrawingKit_CenterMarks", CenterMarks()),
@@ -4283,7 +4359,7 @@ COMMAND_GROUPS = [
                           "DrawingKit_StandardViews",
                           "DrawingKit_InsertView", "DrawingKit_ProjectedView", "DrawingKit_Section",
                           "DrawingKit_AlignedSection", "DrawingKit_HatchByPart", "DrawingKit_EditHatch",
-                          "DrawingKit_DetailView",
+                          "DrawingKit_DetailView", "DrawingKit_BreakView",
                           "DrawingKit_AuxView", "DrawingKit_FitToPage", "DrawingKit_ScaleUp",
                           "DrawingKit_ScaleDown", "DrawingKit_SetScale", "DrawingKit_HiddenLines",
                           "DrawingKit_SimplifiedGear",

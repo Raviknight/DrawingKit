@@ -5502,3 +5502,115 @@ class TestMetricBlock(unittest.TestCase):
             self.assertEqual(_titleblock.default_tolerances(page)["preset"], cls)
         _titleblock.set_fields(page, {"general_tolerances": "ASME Y14.5"})
         self.assertIsNone(_titleblock.default_tolerances(page))
+
+
+class TestBreakView(unittest.TestCase):
+    """Break views: a long part with a stretch of its middle left out."""
+
+    def setUp(self):
+        import Part
+        from DrawingKitTools import dimrefs
+        self.dr = dimrefs
+        self.doc = App.newDocument("BreakView")
+        s = Part.makeCylinder(15, 600, App.Vector(0, 0, 0), App.Vector(1, 0, 0))
+        s = s.fuse(Part.makeCylinder(20, 80, App.Vector(260, 0, 0), App.Vector(1, 0, 0)))
+        s = s.cut(Part.makeCylinder(4, 60, App.Vector(30, 0, -30), App.Vector(0, 0, 1)))
+        self.shaft = self.doc.addObject("Part::Feature", "Shaft")
+        self.shaft.Shape = s.removeSplitter()
+        self.doc.recompute()
+        self.page = core.create_page(self.doc, "A3", "Landscape")
+        core.add_standard_views(self.page, [self.shaft])
+        self.doc.recompute()
+
+    def tearDown(self):
+        App.closeDocument(self.doc.Name)
+
+    def views(self):
+        out = {}
+        for v in self.page.Views:
+            for w in (v.Views if v.isDerivedFrom("TechDraw::DrawProjGroup") else [v]):
+                if w.isDerivedFrom("TechDraw::DrawViewPart"):
+                    out[w.Label] = w
+        return out
+
+    def length_dim(self, view):
+        vs = list(self.dr._all(view, "Vertex"))
+        lo = min(vs, key=lambda t: (t[1].Point.x, t[1].Point.y))
+        hi = max(vs, key=lambda t: (t[1].Point.x, -t[1].Point.y))
+        d = self.doc.addObject("TechDraw::DrawViewDimension", "Len")
+        d.Type = "DistanceX"
+        self.page.addView(d)
+        d.References2D = [(view, "Vertex%d" % lo[0]), (view, "Vertex%d" % hi[0])]
+        self.doc.recompute()
+        return d
+
+    def at(self, view, x):
+        return core.model_to_page(view, App.Vector(x, 0, 0))
+
+    def test_break_keeps_true_length_and_lines_up(self):
+        from DrawingKitTools import breakview
+        v = self.views()
+        front, right = v["Front"], v["Right"]
+        d = self.length_dim(front)
+        circ = [i for i, e in self.dr._all(v["Top"], "Edge") if "Circle" in e.Curve.TypeId][0]
+        dia = self.doc.addObject("TechDraw::DrawViewDimension", "Dia")
+        dia.Type = "Diameter"
+        self.page.addView(dia)
+        dia.References2D = [(v["Top"], "Edge%d" % circ)]
+        self.doc.recompute()
+        self.assertAlmostEqual(d.getRawValue(), 600.0, places=3)
+        rx = core.view_center(right)[0]
+        fx = core.view_center(front)[0]
+        broken, lost, made = breakview.add_break(self.page, front, self.at(front, 80),
+                                                 self.at(front, 240))
+        self.assertEqual(lost, [])
+        v = self.views()
+        self.assertEqual(sorted(b.Label for b in broken), ["Front", "Top"])   # lined up
+        self.assertEqual(v["Front"].TypeId, "TechDraw::DrawBrokenView")
+        self.assertEqual(v["Right"].TypeId, "TechDraw::DrawViewPart")
+        self.assertFalse(any(o.isDerivedFrom("TechDraw::DrawProjGroup") for o in self.page.Views))
+        self.assertAlmostEqual(d.getRawValue(), 600.0, places=3)      # the true length
+        self.assertAlmostEqual(dia.getRawValue(), 8.0, places=3)
+        # drawn shorter: 160 taken out, the gap put in
+        f = v["Front"]
+        s = core.view_scale(f)
+        xs = [p.Point.x for _i, p in self.dr._all(f, "Vertex")]
+        self.assertAlmostEqual(max(xs) - min(xs), 600 - 160 + breakview.GAP / s, places=2)
+        # the end view moved in by half of that
+        moved = (160 - breakview.GAP / s) * s / 2.0
+        self.assertAlmostEqual(abs(core.view_center(v["Right"])[0] - rx), moved, places=3)
+        self.assertAlmostEqual(core.view_center(f)[0], fx, places=3)
+        # clicks on the broken view find the part again
+        p = core.page_to_model(f, *core.model_to_page(f, App.Vector(400, 0, 0)))
+        self.assertAlmostEqual(p.x, 400.0, places=4)
+        # a second break, on the broken view: both views get it, length kept
+        broken, lost, made = breakview.add_break(self.page, f, self.at(f, 360), self.at(f, 520))
+        self.assertEqual(sorted(b.Label for b in broken), ["Front", "Top"])
+        self.assertEqual(len(self.views()["Front"].Breaks), 2)
+        self.assertEqual(len(self.views()["Top"].Breaks), 2)
+        self.assertAlmostEqual(d.getRawValue(), 600.0, places=3)
+        sk = self.views()["Front"].Breaks[0]
+        self.assertEqual(getattr(sk, breakview.LINES_OF), self.views()["Front"].Name)
+
+    def test_dimension_in_the_part_taken_out_goes(self):
+        from DrawingKitTools import breakview
+        front = self.views()["Front"]
+        circ = [i for i, e in self.dr._all(self.views()["Top"], "Edge")
+                if "Circle" in e.Curve.TypeId][0]
+        top = self.views()["Top"]
+        dia = self.doc.addObject("TechDraw::DrawViewDimension", "Dia")
+        dia.Type = "Diameter"
+        self.page.addView(dia)
+        dia.References2D = [(top, "Edge%d" % circ)]
+        self.doc.recompute()
+        _b, lost, _m = breakview.add_break(self.page, front, self.at(front, 10), self.at(front, 60))
+        self.assertEqual(len(lost), 1)                   # the hole at 30 was taken out
+        self.assertIsNone(self.doc.getObject("Dia"))
+
+    def test_refuses(self):
+        from DrawingKitTools import breakview
+        front = self.views()["Front"]
+        with self.assertRaises(ValueError):
+            breakview.add_break(self.page, front, self.at(front, 100), self.at(front, 101))
+        self.assertFalse(breakview.can_break(None))
+        self.assertTrue(breakview.can_break(front))

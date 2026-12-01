@@ -2218,6 +2218,11 @@ def view_box(view):
         if f is not None:
             k = s * f
             return (x + ext[0] * k, y + ext[1] * k, x + ext[2] * k, y + ext[3] * k)
+    if is_broken_view(view):
+        # shorter than the part: what TechDraw drew
+        ext = drawn_extent(view)
+        if ext is not None:
+            return (x + ext[0] * s, y + ext[1] * s, x + ext[2] * s, y + ext[3] * s)
     w, h = extra_view_size(view)
     rot = math.radians(float(getattr(getattr(view, "Rotation", 0.0), "Value",
                                      getattr(view, "Rotation", 0.0)) or 0.0))
@@ -2672,11 +2677,19 @@ def model_to_local(view, point, shape=None):
         # the detail's centre (and scaled by its own scale)
         bx, by = model_to_local(base, point, shape)
         return bx - ax, by - ay
+    if is_broken_view(view):
+        # TechDraw knows where each piece of a broken view went
+        p = view.mapPoint3dToView(App.Vector(point))
+        return p.x, p.y
     shape = shape or source_shape(view.Source)
     d, right, up = view_axes(view)
     v = App.Vector(point) - shape_centre(shape, d)
     ox, oy = view_offset(view, shape)
     return v.dot(right) + ox, v.dot(up) + oy
+
+
+def is_broken_view(view):
+    return view.isDerivedFrom("TechDraw::DrawBrokenView") and bool(getattr(view, "Breaks", None))
 
 
 def detail_base(view):
@@ -2711,6 +2724,16 @@ def page_to_model(view, px, py, shape=None):
         return page_to_model(base, bcx + lx * bs, bcy + ly * bs, shape)
     shape = shape or source_shape(view.Source)
     d, right, up = view_axes(view)
+    if is_broken_view(view):
+        # pieces moved along the break: walk to the point TechDraw puts there
+        lx, ly = (px - cx) / s, (py - cy) / s
+        p = shape_centre(shape, d) + right * lx + up * ly
+        for _ in range(4):
+            m = view.mapPoint3dToView(p)
+            if abs(m.x - lx) < 1e-6 and abs(m.y - ly) < 1e-6:
+                break
+            p = p + right * (lx - m.x) + up * (ly - m.y)
+        return p
     ox, oy = view_offset(view, shape)
     return shape_centre(shape, d) + right * ((px - cx) / s - ox) + up * ((py - cy) / s - oy)
 
