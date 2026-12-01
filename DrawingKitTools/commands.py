@@ -213,6 +213,17 @@ def after_new_views(page, views, tries=40, every_ms=250):
                     gears.simplify(v, True)
             except Exception as e:
                 App.Console.PrintWarning("DrawingKit gear: %s\n" % e)
+        # serrations seen from their face: a few teeth and a note
+        from . import serrations
+        for v in views:
+            try:
+                if v.isDerivedFrom("TechDraw::DrawViewDetail") or serrations.is_simplified(v):
+                    continue
+                shape = core.source_shape(list(v.Source))
+                if any(serrations._faces_on(v, z) for z in serrations.zones(shape)):
+                    serrations.simplify(v, True)
+            except Exception as e:
+                App.Console.PrintWarning("DrawingKit serrations: %s\n" % e)
     try:
         marks = props.new_views(views)
     except Exception as e:
@@ -3897,37 +3908,48 @@ class LineWeights:
 class SimplifiedGear:
     def GetResources(self):
         return {"Pixmap": icon("DrawingKit_Gear.svg"),
-                "MenuText": "Simplified gear on/off",
+                "MenuText": "Simplified gears and serrations on/off",
                 "ToolTip": "Draw gears the usual way (ISO 2203): the outline at the tip "
                            "diameter and the pitch line or circle as a chain line, the teeth "
-                           "left to the gear data. Select views of a gear (or none for every "
-                           "gear on the sheet); click again for the full teeth."}
+                           "left to the gear data. Serrations seen from their face: a few "
+                           "teeth at one end and a note (count, angle, pitch, depth). Select "
+                           "views (or none for the whole sheet); click again for every tooth."}
 
     def IsActive(self):
         return App.ActiveDocument is not None and bool(pages(App.ActiveDocument))
 
     def Activated(self):
-        from . import gears
+        from . import gears, serrations
         views = [o for o in Gui.Selection.getSelection() if o.isDerivedFrom("TechDraw::DrawViewPart")]
         page = parent_page(views[0]) if views else target_page()
         if page is None:
-            warn("Select views of a gear, or the page.")
+            warn("Select views of a gear or serrations, or the page.")
             return
         doc = page.Document
+
+        def simplified(v):
+            return gears.is_simplified(v) or serrations.is_simplified(v)
+
         if views:
-            on = not gears.is_simplified(views[0])
+            on = not simplified(views[0])
 
             def work():
                 done = []
                 for v in views:
                     if gears.is_simplified(v) != on:
-                        done += gears.simplify(v, on)
+                        try:
+                            done += gears.simplify(v, on)
+                        except ValueError:
+                            pass        # no gear in it
+                    if not v.isDerivedFrom("TechDraw::DrawViewDetail") and \
+                            serrations.is_simplified(v) != on and serrations.simplify(v, on):
+                        done.append(v)
                 return done
         else:
-            on = not any(gears.is_simplified(v) for v in core.part_views(page))
+            on = not any(simplified(v) for v in core.part_views(page))
 
             def work():
-                return gears.simplify_page(page, on)
+                return gears.simplify_page(page, on) + serrations.simplify_page(page, on)
         try:
             done = run_in_transaction(doc, "DrawingKit simplified gear", work)
         except ValueError as e:
@@ -3935,9 +3957,10 @@ class SimplifiedGear:
             return
         doc.recompute()
         if not done:
-            warn("No gear found in %s." % ("the selected views" if views else page.Label))
+            warn("No gear or serrations found in %s." % ("the selected views" if views else page.Label))
             return
-        say("%d view(s): gear drawn %s" % (len(done), "simplified (pitch line)" if on else "with its teeth"))
+        say("%d view(s): gears and serrations drawn %s" % (
+            len(done), "simplified" if on else "with every tooth"))
 
 
 class PropertiesDialog(QtWidgets.QDialog):
@@ -4033,7 +4056,8 @@ class PropertiesDialog(QtWidgets.QDialog):
         self.marks_new.setChecked(bool(s["marks_new"]))
         f.addRow("", self.hidden_new)
         f.addRow("", self.marks_new)
-        self.gears = QtWidgets.QCheckBox("Gears simplified on new views (outline and pitch line)")
+        self.gears = QtWidgets.QCheckBox("Gears and serrations simplified on new views "
+                                         "(outline and pitch line; a few teeth and a note)")
         self.gears.setChecked(bool(s.get("gears_simplified", True)))
         f.addRow("", self.gears)
 
@@ -4443,6 +4467,12 @@ class AlignmentObserver:
                     dimsmod.refresh_limits(pg)
             except Exception as e:
                 App.Console.PrintWarning("DrawingKit dimension values: %s\n" % e)
+            try:
+                from . import serrations     # edges numbered afresh: formats again
+                for pg in pages(d):
+                    serrations.refresh_page(pg)
+            except Exception as e:
+                App.Console.PrintWarning("DrawingKit serrations: %s\n" % e)
             try:
                 fixed = dimrefs.repair(d)
                 if fixed:

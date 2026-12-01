@@ -5354,3 +5354,59 @@ class TestBatch4(DocTest):
         iso = [v for v in page.Views if v.Label == "Isometric view"]
         self.assertEqual(len(iso), 1)
         self.assertAlmostEqual(float(iso[0].Scale), core.iso_scale(s))
+
+class TestSerrations(DocTest):
+    def _block(self, n=30, pitch=0.5, depth=0.25):
+        import Part
+        pts = [App.Vector(n * pitch, 5, 0), App.Vector(0, 5, 0)]
+        for i in range(n):
+            pts.append(App.Vector(i * pitch, depth, 0))
+            pts.append(App.Vector(i * pitch + pitch / 2.0, 0, 0))
+        pts.append(App.Vector(n * pitch, depth, 0))
+        pts.append(pts[0])
+        face = Part.Face(Part.makePolygon(pts))
+        obj = self.doc.addObject("Part::Feature", "Jaw")
+        obj.Shape = face.extrude(App.Vector(0, 0, 12))
+        self.doc.recompute()
+        return obj
+
+    def test_zone_found(self):
+        from DrawingKitTools import serrations
+        zs = serrations.zones(self._block())
+        self.assertEqual(len(zs), 1)
+        z = zs[0]
+        self.assertEqual(z["teeth"], 30)
+        self.assertAlmostEqual(z["pitch"], 0.5, places=6)
+        self.assertAlmostEqual(z["angle"], 90.0, places=3)
+        self.assertAlmostEqual(z["depth"], 0.25, places=6)
+        self.assertEqual(serrations.note_text(z), "30 SERRATIONS 90° PITCH 0.5 DEPTH 0.25")
+        self.assertEqual(serrations.zones(self.box), [])
+
+    def test_face_view_simplified_end_view_kept(self):
+        from DrawingKitTools import serrations
+        jaw = self._block()
+        page = core.create_page(self.doc, "A3", "Landscape")
+        face = core.insert_view(page, [jaw], App.Vector(0, -1, 0), App.Vector(1, 0, 0), (150, 150),
+                                scale=4.0)
+        end = core.insert_view(page, [jaw], App.Vector(0, 0, 1), App.Vector(1, 0, 0), (150, 230),
+                               scale=4.0)
+        self.doc.recompute()
+        self.assertEqual([v.Name for v in serrations.candidates(page)], [face.Name])
+        self.assertTrue(serrations.simplify(face))
+        st = serrations._state(face)
+        hidden = [i for i, w in st["edges"] if w == "hide"]
+        thin = [i for i, w in st["edges"] if w == "thin"]
+        self.assertEqual(len(thin), serrations.KEEP)
+        self.assertGreater(len(hidden), 40)
+        # (never read face.GeomFormats from Python: FreeCAD 1.1 then crashes
+        # when the document closes)
+        note = self.doc.getObject(st["note"])
+        self.assertIn("30 SERRATIONS", note.Symbol)
+        # again, as TechDraw drew it: the same edges, nothing new
+        serrations.refresh_page(page)
+        self.assertEqual(serrations._state(face)["edges"], st["edges"])
+        # off: every tooth back, the note gone
+        self.assertTrue(serrations.simplify(face, False))
+        self.assertFalse(serrations.is_simplified(face))
+        self.assertIsNone(self.doc.getObject(st["note"]))
+        self.assertFalse(serrations.is_simplified(end))
