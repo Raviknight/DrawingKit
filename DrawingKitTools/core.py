@@ -2020,6 +2020,105 @@ def add_standard_views(page, objs, isometric=False, front=None):
     return group
 
 
+# Insert view: one view of a chosen orientation, as Onshape's Insert view.
+# (name, direction (towards the viewer), x direction), model axes as in
+# STANDARD_DIRECTIONS (Front looks along -Y).
+ORIENTATIONS_3D = [
+    ("Front", App.Vector(0, -1, 0), App.Vector(1, 0, 0)),
+    ("Top", App.Vector(0, 0, 1), App.Vector(1, 0, 0)),
+    ("Right", App.Vector(1, 0, 0), App.Vector(0, 1, 0)),
+    ("Left", App.Vector(-1, 0, 0), App.Vector(0, -1, 0)),
+    ("Back", App.Vector(0, 1, 0), App.Vector(-1, 0, 0)),
+    ("Bottom", App.Vector(0, 0, -1), App.Vector(1, 0, 0)),
+    ("Isometric", App.Vector(1, -1, 1), App.Vector(1, 1, 0)),
+]
+
+
+def orientation(name):
+    """(direction, x direction) of a named orientation."""
+    for n, d, x in ORIENTATIONS_3D:
+        if n == name:
+            return App.Vector(d), App.Vector(x)
+    raise ValueError("Unknown orientation %r" % name)
+
+
+def first_view_scale(page, shape, direction, xdirection, share=0.45):
+    """Standard scale for the first view on a sheet: about ``share`` of the
+    biggest free area each way, leaving room for the views projected from
+    it and their dimensions."""
+    w, h = projected_extent(shape, direction, xdirection)
+    regions = page_regions(page)
+    if not regions:
+        return 1.0
+    rx0, ry0, rx1, ry1 = max(regions, key=lambda r: (r[2] - r[0]) * (r[3] - r[1]))
+    return pick_scale_for_box(w, h, share * (rx1 - rx0), share * (ry1 - ry0))
+
+
+def inserted_view_size(page, objs, direction, xdirection, scale=None):
+    """(w, h) paper mm of the view insert_view makes (for its preview), and
+    the scale it is drawn at."""
+    shape = source_shape(objs)
+    if scale is None:
+        group, extras = page_content(page)
+        scale = float(page.Scale) if (group is not None or extras) else \
+            first_view_scale(page, shape, direction, xdirection)
+    w, h = projected_extent(shape, direction, xdirection)
+    return w * scale, h * scale, scale
+
+
+def insert_view(page, objs, direction, xdirection, at, scale=None, name=None, hidden=False):
+    """One view of ``objs`` looking along ``direction`` (towards the
+    viewer), centred at page point ``at``.
+
+    The first view on a sheet starts a projection group (views projected
+    from it join the group, as with the standard views) and sets the
+    sheet's scale unless ``scale`` is given; later views are views of their
+    own at the sheet's scale (or ``scale``), laid out with the rest by Fit
+    to page. Returns the view."""
+    doc = page.Document
+    shape = source_shape(objs)   # fails early if nothing usable
+    group, extras = page_content(page)
+    first = group is None and not extras
+    own = scale is not None
+    if first and not own:
+        page.Scale = first_view_scale(page, shape, direction, xdirection)
+    s = float(scale) if own else float(page.Scale)
+    if first:
+        group = doc.addObject("TechDraw::DrawProjGroup", "ProjGroup")
+        page.addView(group)
+        group.Source = list(objs)
+        # the scale before any view exists (see add_standard_views)
+        group.ScaleType = "Custom" if own else "Page"
+        group.Scale = s
+        make_aligned(group, True)
+        view = group.addProjection("Front")
+        view.Direction = direction
+        view.XDirection = xdirection
+        view.RotationVector = xdirection
+        # placed once its view exists (as add_standard_views does): moved
+        # before, the page drew the group at the sheet's corner
+        group.X, group.Y = float(at[0]), float(at[1])
+        group.touch()
+        if name:
+            group.Label = "%s view" % name
+        fill_title_block(page, objs[0])
+    else:
+        view = doc.addObject("TechDraw::DrawViewPart", "View")
+        page.addView(view)
+        view.Source = list(objs)
+        view.Direction = direction
+        view.XDirection = xdirection
+        view.ScaleType = "Custom" if own else "Page"
+        view.Scale = s
+        view.X, view.Y = float(at[0]), float(at[1])
+        if name:
+            view.Label = "%s view" % name
+    if hidden:
+        set_hidden_lines([view], True)
+    view.touch()
+    return view
+
+
 # ---------------------------------------------------------------------------
 # Section views
 # ---------------------------------------------------------------------------

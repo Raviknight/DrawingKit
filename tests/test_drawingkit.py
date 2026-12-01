@@ -619,6 +619,56 @@ class TestProjectedViews(DocTest):
         self.assertAlmostEqual(back.y, p.y, places=6)
 
 
+class TestInsertView(DocTest):
+    def setUp(self):
+        super().setUp()
+        self.page = core.create_page(self.doc, "A3", "Landscape")
+
+    def test_orientations_are_square_on(self):
+        for name, d, x in core.ORIENTATIONS_3D:
+            self.assertAlmostEqual(d.dot(x), 0.0, places=9, msg=name)
+        d, x = core.orientation("Front")
+        self.assertTrue(d.isEqual(core.STANDARD_DIRECTIONS["Front"][0], 1e-9))
+        with self.assertRaises(ValueError):
+            core.orientation("Sideways")
+
+    def test_first_view_starts_a_group_and_sets_the_scale(self):
+        d, x = core.orientation("Top")
+        w, h, s = core.inserted_view_size(self.page, [self.box], d, x)
+        view = core.insert_view(self.page, [self.box], d, x, (150, 150), name="Top", hidden=True)
+        self.doc.recompute()
+        group = core.parent_group(view)
+        self.assertIsNotNone(group)
+        self.assertTrue(core.same(group.Anchor, view))
+        self.assertTrue(App.Vector(view.Direction).normalize().isEqual(d, 1e-9))
+        self.assertAlmostEqual(float(self.page.Scale), s)
+        self.assertEqual((float(group.X), float(group.Y)), (150.0, 150.0))
+        self.assertEqual(group.Label, "Top view")
+        self.assertTrue(core.has_hidden_lines([view]))
+        # the sheet's scale is a standard one leaving room round the view
+        self.assertIn(s, [core.scale_value(r) for r in core.STANDARD_SCALES])
+        # views projected from it join its group
+        fx, fy = core.view_center(view)
+        item = core.add_projected_view(self.page, view, (fx, fy - 120))
+        self.assertIn(item.Name, [v.Name for v in group.Views])
+
+    def test_later_views_are_their_own(self):
+        d, x = core.orientation("Front")
+        core.insert_view(self.page, [self.box], d, x, (120, 180))
+        page_scale = float(self.page.Scale)
+        d2, x2 = core.orientation("Isometric")
+        iso = core.insert_view(self.page, [self.box], d2, x2, (300, 180), name="Isometric")
+        own = core.insert_view(self.page, [self.box], d, x, (300, 80), scale=2.0)
+        self.doc.recompute()
+        self.assertEqual(iso.TypeId, "TechDraw::DrawViewPart")
+        self.assertEqual((iso.ScaleType, float(iso.Scale)), ("Page", page_scale))
+        self.assertEqual(iso.Label, "Isometric view")
+        self.assertEqual((own.ScaleType, float(own.Scale)), ("Custom", 2.0))
+        self.assertEqual(float(self.page.Scale), page_scale)      # sheet scale unchanged
+        group, extras = core.page_content(self.page)
+        self.assertEqual(sorted(v.Name for v in extras), sorted([iso.Name, own.Name]))
+
+
 class TestCenterMarks(DocTest):
     def setUp(self):
         super().setUp()

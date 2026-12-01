@@ -889,6 +889,155 @@ class ProjectedView:
                             on_done=on_done, finish_on_right_click=False)
 
 
+def document_parts(doc):
+    """The parts a view can be made of: the selected ones first, then every
+    visible top-level solid (a Body, a Part container, an imported shape)."""
+    out = list(selected_parts())
+    names = {o.Name for o in out}
+    for o in doc.Objects:
+        if o.Name in names or o.isDerivedFrom("TechDraw::DrawView"):
+            continue
+        try:
+            if o.getParentGeoFeatureGroup() is not None:
+                continue                      # inside a Body or a Part
+            vo = getattr(o, "ViewObject", None)
+            if vo is not None and not vo.Visibility:
+                continue
+            if core.shape_of(o) is None:
+                continue
+        except Exception:
+            continue
+        out.append(o)
+        names.add(o.Name)
+    return out
+
+
+def camera_orientation(doc):
+    """(direction, x direction) of the 3D view's camera, or None."""
+    try:
+        views = Gui.getDocument(doc.Name).mdiViewsOfType("Gui::View3DInventor")
+        if not views:
+            return None
+        v = views[0]
+        into = App.Vector(v.getViewDirection())
+        x = v.getCameraOrientation().multVec(App.Vector(1, 0, 0))
+    except Exception:
+        return None
+
+    def clean(vec):
+        vec = App.Vector(*[0.0 if abs(c) < 1e-6 else c for c in (vec.x, vec.y, vec.z)])
+        vec.normalize()
+        return vec
+    return clean(-into), clean(x)
+
+
+class InsertViewDialog(ui.Popover):
+    """Part, orientation, scale: one view, as Onshape's Insert view."""
+
+    last = {"orient": "Front", "scale": None, "hidden": False, "project": True}
+
+    def __init__(self, parts, page):
+        super().__init__("Insert view")
+        self.part = ui.combo([(o.Name, o.Label) for o in parts], parts[0].Name, 170)
+        self.part.setToolTip("Part or assembly to draw")
+        names = [n for n, _d, _x in core.ORIENTATIONS_3D] + ["3D view"]
+        self.orient = ui.combo([(n, "As in the 3D view" if n == "3D view" else n) for n in names],
+                               self.last["orient"], 130)
+        self.orient.setToolTip("Which way the view looks at the part (\"As in the 3D view\": "
+                               "the way the 3D view looks at it now)")
+        self.add_row(self.part, self.orient, stretch=True)
+        group, extras = core.page_content(page)
+        empty = group is None and not extras
+        first = ("Fit the sheet" if empty else "Sheet scale %s" % core.scale_text(float(page.Scale)))
+        items = [(None, first)] + [(core.scale_value(r), "%d:%d" % r) for r in core.STANDARD_SCALES]
+        self.scale = ui.combo(items, self.last["scale"], 120)
+        self.scale.setToolTip("The sheet's scale (on an empty sheet: the largest standard scale "
+                              "that leaves room for the views projected from this one), or a "
+                              "scale of its own for this view")
+        self.hidden = ui.toggle("Hidden lines", self.last["hidden"], "Show hidden edges dashed")
+        self.project = ui.toggle("+ Projected views", self.last["project"],
+                                 "After placing it, move the mouse round it and click to add "
+                                 "the views projected from it (Esc to stop)")
+        self.add_row(self.scale, self.hidden, self.project, stretch=True)
+
+    def choice(self):
+        c = {"part": self.part.currentData(), "orient": self.orient.currentData(),
+             "scale": self.scale.currentData(), "hidden": self.hidden.isChecked(),
+             "project": self.project.isChecked()}
+        InsertViewDialog.last = {k: c[k] for k in ("orient", "scale", "hidden", "project")}
+        return c
+
+
+class InsertView:
+    def GetResources(self):
+        return {"Pixmap": icon("DrawingKit_InsertView.svg"),
+                "MenuText": "Insert view",
+                "ToolTip": "One view of a part: pick the part, which way it looks (front, "
+                           "top, right, left, back, bottom, isometric or as in the 3D view) "
+                           "and the scale, then click where it goes. Move the mouse round it "
+                           "and click to add views projected from it; Esc to stop."}
+
+    def IsActive(self):
+        return App.ActiveDocument is not None
+
+    def Activated(self):
+        doc = App.ActiveDocument
+        parts = document_parts(doc)
+        if not parts:
+            warn("There is no part to draw in this document.")
+            return
+        page = target_page()
+        if page is None:
+            if pages(doc):
+                warn("There are several pages. Select the page (or a view on it) first.")
+                return
+            dlg = SheetDialog(all_sheets(), Gui.getMainWindow())
+            if not (dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()):
+                return
+            size, orient, _, _ = dlg.choice()
+            block = dlg.title_style()
+            page = run_in_transaction(doc, "DrawingKit new sheet",
+                                      lambda: core.create_page(doc, size, orient, style=block))
+            doc.recompute()
+        dlg = InsertViewDialog(parts, page)
+        if not dlg.run():
+            return
+        c = dlg.choice()
+        objs = [doc.getObject(c["part"])]
+        if c["orient"] == "3D view":
+            dirs = camera_orientation(doc)
+            if dirs is None:
+                warn("No 3D view to take the direction from; using Front.")
+                dirs = core.orientation("Front")
+            name = "3D"
+        else:
+            dirs, name = core.orientation(c["orient"]), c["orient"]
+        try:
+            w, h, s = core.inserted_view_size(page, objs, dirs[0], dirs[1], c["scale"])
+        except Exception as e:
+            warn("Can't draw %s: %s" % (objs[0].Label, e))
+            return
+        show_page(page)
+        Gui.updateGui()
+
+        def place(pt):
+            view = run_in_transaction(
+                doc, "DrawingKit insert view",
+                lambda: core.insert_view(page, objs, dirs[0], dirs[1], pt, scale=c["scale"],
+                                         name=name, hidden=c["hidden"]))
+            doc.recompute()
+            show_page(page)
+            watch_redraw(page)
+            say("%s view of %s at %s%s" % (name, objs[0].Label, core.scale_text(s),
+                                          "; click round it for projected views, Esc to stop"
+                                          if c["project"] else ""))
+            if c["project"]:
+                QtCore.QTimer.singleShot(0, lambda: ProjectedView()._pick(page, view))
+
+        _one_click(page, "Click where the %s view goes (%s)." % (name, core.scale_text(s)),
+                   lambda pt: [("rect", pt[0], pt[1], w, h)], place)
+
+
 class CenterMarks:
     def GetResources(self):
         return {"Pixmap": icon("DrawingKit_CenterMarks.svg"),
@@ -3593,6 +3742,7 @@ COMMANDS = [
     ("DrawingKit_Table", Table()),
     ("DrawingKit_Standard", DrawingStandard()),
     ("DrawingKit_StandardViews", StandardViews()),
+    ("DrawingKit_InsertView", InsertView()),
     ("DrawingKit_ProjectedView", ProjectedView()),
     ("DrawingKit_Section", Section()),
     ("DrawingKit_AlignedSection", AlignedSection()),
@@ -3679,7 +3829,7 @@ SETTINGS_COMMANDS = ["DrawingKit_ButtonsInTechDraw"]
 # toolbars in the DrawingKit workbench
 COMMAND_GROUPS = [
     ("DrawingKit views", ["DrawingKit_NewSheet", "DrawingKit_Standard", "DrawingKit_StandardViews",
-                          "DrawingKit_ProjectedView", "DrawingKit_Section",
+                          "DrawingKit_InsertView", "DrawingKit_ProjectedView", "DrawingKit_Section",
                           "DrawingKit_AlignedSection", "DrawingKit_HatchByPart", "DrawingKit_EditHatch",
                           "DrawingKit_DetailView",
                           "DrawingKit_AuxView", "DrawingKit_FitToPage", "DrawingKit_ScaleUp",
