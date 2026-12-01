@@ -324,6 +324,9 @@ class Sketch:
         w = len(txt) * size * 0.6
         x0 = x if anchor == "start" else x - w
         x1 = x + w
+        if anchor == "end":
+            x0, x1 = x - w * 1.3, x      # right-aligned: all of it left of x
+
         if rot:
             # rotated about (x, y): along the text is now up the page
             pts = [(x - size * 0.7, y + (x0 - x)), (x + size * 0.4, y + (x1 - x))]
@@ -434,8 +437,23 @@ def frame_segments(p):
     rows = p.get("rows")
     if rows:
         return rows
-    return [{k: p.get(k) for k in ("char", "tol", "dia", "mod", "datums", "datum_mods",
-                                   "zones", "uval", "proj", "std")}]
+    seg = {k: p.get(k) for k in ("char", "tol", "dia", "mod", "datums", "datum_mods",
+                                 "zones", "uval", "proj", "std")}
+    for k in ("prefix", "suffix"):
+        if p.get(k):
+            seg[k] = p[k]
+    return [seg]
+
+
+def row_composite(p, segs, r):
+    """True if row ``r`` shares the characteristic cell of the row above
+    (a composite frame, ASME Y14.5 / ISO 5458). Each row says so itself; a
+    frame from before rows could choose says it once for all rows."""
+    if r == 0 or r >= len(segs):
+        return False
+    if "composite" in segs[r]:
+        return bool(segs[r]["composite"])
+    return bool(p.get("composite"))
 
 
 def _field(name, row):
@@ -560,13 +578,14 @@ def dim_text_side(dim, label_x):
 def draw_frame(sk, anchor, box_centre, p, values, align=None):
     """Feature control frame centred at box_centre; leader+arrow to anchor.
 
-    Several segments stack downwards. Composite: one characteristic box
-    spans all rows (ASME Y14.5 composite tolerancing). Stacked: each row
-    has its own characteristic."""
+    Several segments stack downwards. A composite row shares the
+    characteristic cell of the row above (one symbol spans them, ASME
+    Y14.5 composite tolerancing); any other row has its own (stacked).
+    Each row may have a prefix before the frame and a suffix after it;
+    text above the frame (``count``, e.g. 6X) and below it (``lower``)."""
     k = sk.k
     H = gdt.H * k
     segs = frame_segments(p)
-    composite = bool(p.get("composite")) and len(segs) > 1
     widths = []
     for seg in segs:
         tol_w, datum_ws = segment_cells(seg, k)
@@ -580,20 +599,33 @@ def draw_frame(sk, anchor, box_centre, p, values, align=None):
         x0 = bx - half if side == "left" else bx + half - W
         bx = x0 + W / 2.0
     ytop = by + n * H / 2.0
-    if composite:
-        sk.rect(x0, ytop - n * H, x0 + H, ytop)
-        _symbol(sk, segs[0].get("char", "position"), x0, ytop - (n - 1) * H / 2.0)
+    # characteristic cells: one per run of composite rows
+    r = 0
+    while r < n:
+        end = r + 1
+        while end < n and row_composite(p, segs, end):
+            end += 1
+        y1, y0 = ytop - r * H, ytop - end * H
+        sk.rect(x0, y0, x0 + H, y1)
+        _symbol(sk, segs[r].get("char", "position"), x0, (y0 + y1) / 2.0 + H / 2.0)
+        r = end
+    pre_w = suf_w = 0.0
     for r, seg in enumerate(segs):
         y1 = ytop - r * H
         y0 = y1 - H
         cy = (y0 + y1) / 2.0
         tol_w, datum_ws = segment_cells(seg, k)
         row_w = H + tol_w + sum(datum_ws)
-        sk.rect(x0 + (H if composite else 0.0), y0, x0 + row_w, y1)
+        sk.rect(x0 + H, y0, x0 + row_w, y1)
         x = x0 + H
-        if not composite:
-            sk.line((x, y0), (x, y1))
-            _symbol(sk, seg.get("char", "position"), x0, y1)
+        pre, suf = values.get(_field("prefix", r), seg.get("prefix") or ""), \
+            values.get(_field("suffix", r), seg.get("suffix") or "")
+        if pre:
+            sk.text(x0 - 1.2 * k, cy, pre, anchor="end", editable=_field("prefix", r))
+            pre_w = max(pre_w, (len(pre) * _CHAR_W + 1.2) * k)
+        if suf:
+            sk.text(x0 + row_w + 1.2 * k, cy, suf, anchor="start", editable=_field("suffix", r))
+            suf_w = max(suf_w, row_w - W + (len(suf) * _CHAR_W + 1.2) * k)
         tx = x + 1.5 * k
         if seg.get("dia"):
             _dia(sk, tx, cy, 2.6 * k)
@@ -627,15 +659,20 @@ def draw_frame(sk, anchor, box_centre, p, values, align=None):
                 circled(sk, (mx, cy), 1.5 * k, gdt.MODIFIERS[m])
             x += w
     count = values.get("count", p.get("count", ""))
-    sk.body = (x0, ytop - n * H, x0 + W, ytop + (5.0 * k if (count or p.get("cf")) else 0.0))
+    lower = values.get("lower", p.get("lower", ""))
+    between = p.get("between") or []
+    below = 5.0 * k if (lower or (len(between) == 2 and all(between))) else 0.0
+    sk.body = (x0 - pre_w, ytop - n * H - below, x0 + W + max(0.0, suf_w),
+               ytop + (5.0 * k if (count or p.get("cf")) else 0.0))
     if count:
         sk.text(x0, ytop + 2.5 * k, count, anchor="start", editable="count")
     if p.get("cf"):
         # ASME continuous feature: ⟨CF⟩ next to the frame, above its right end
         hex_box(sk, (x0 + W - 3.2 * k, ytop + 2.8 * k), "CF")
-    between = p.get("between") or []
     if len(between) == 2 and all(between):
         draw_between(sk, bx, ytop - n * H - 3.0 * k, between[0], between[1])
+    elif lower:
+        sk.text(x0, ytop - n * H - 2.8 * k, lower, anchor="start", editable="lower")
     if anchor is not None:
         # leave from the left or right end of the first row, as usual
         first_cy = ytop - H / 2.0

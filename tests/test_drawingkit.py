@@ -1316,6 +1316,24 @@ class TestAnnotations(DocTest):
         h = float(re.search(r'height="([\d.]+)mm"', fr.Symbol).group(1))
         self.assertGreater(h, 2 * 7.0)        # two rows tall
 
+    def test_rows_choose_composite_each(self):
+        # Onshape-style: row 2 Composite (shares row 1's symbol), row 3 its own
+        rows = self._two_rows(True)["rows"]
+        rows[1]["composite"] = True
+        rows.append({"char": "perpendicularity", "tol": "0.01", "dia": False, "mod": "",
+                     "datums": ["A", "", ""], "datum_mods": ["", "", ""], "composite": False,
+                     "prefix": "2X", "suffix": "MAX"})
+        fr = self.annot.add_frame(self.page, (300, 230), {"char": "position", "rows": rows,
+                                                          "lower": "BOUNDARY"})
+        self.assertEqual(fr.Symbol.count("transform=\"translate"), 2)   # position, perpendicularity
+        texts = list(fr.EditableTexts)
+        for t in ("2X", "MAX", "BOUNDARY", "0.01"):
+            self.assertIn(t, texts)
+        from DrawingKitTools import editing
+        start, segs = editing.frame_start(fr)
+        self.assertEqual([s.get("composite") for s in segs[1:]], [True, False])
+        self.assertEqual((segs[2]["prefix"], segs[2]["suffix"], start["lower"]), ("2X", "MAX", "BOUNDARY"))
+
     def test_stacked_frame_has_a_symbol_per_row(self):
         fr = self.annot.add_frame(self.page, (300, 230), self._two_rows(False))
         self.assertEqual(fr.Symbol.count("transform=\"translate"), 2)

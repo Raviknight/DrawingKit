@@ -16,7 +16,8 @@ from . import annot
 
 # the frame's own settings: replaced as a whole when it is edited
 FRAME_KEYS = ("char", "tol", "dia", "mod", "datums", "datum_mods", "zones", "uval", "proj",
-              "std", "count", "all_around", "cf", "between", "rows", "composite")
+              "std", "count", "all_around", "cf", "between", "rows", "composite",
+              "prefix", "suffix", "lower")
 
 
 def owner(obj):
@@ -69,10 +70,17 @@ def frame_start(sym):
         for n, i in enumerate([i for i, d in enumerate(ds) if d]):
             ds[i] = v.get(annot._field("datum%d" % (n + 1), r), ds[i])
         seg["datums"] = ds
+        for k in ("prefix", "suffix"):
+            t = v.get(annot._field(k, r), seg.get(k) or "")
+            if t:
+                seg[k] = t
+        if r > 0:
+            seg["composite"] = annot.row_composite(p, annot.frame_segments(p), r)
         segs.append(seg)
     start = dict(p)
     start.update(segs[0])
     start["count"] = v.get("count", p.get("count", ""))
+    start["lower"] = v.get("lower", p.get("lower", ""))
     return start, segs
 
 

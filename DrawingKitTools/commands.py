@@ -1220,20 +1220,28 @@ def _mod_button(values, value, tip):
 
 
 class _SegmentRow:
-    """One frame row: symbol | ⌀ tol Ⓜ | A Ⓜ | B Ⓜ | C Ⓜ  (the modifiers
-    offered follow the drawing standard, ISO or ASME)"""
+    """One frame row, laid out like the frame itself (as Onshape's dialog):
+    prefix | symbol | ⌀ tolerance Ⓜ | A Ⓜ | B Ⓜ | C Ⓜ | suffix.
+    From the second row on, the symbol list starts with 'Composite': the
+    row shares the characteristic cell of the row above (the modifiers
+    offered follow the drawing standard, ISO or ASME)."""
 
-    def __init__(self, seg, show_char=True):
+    COMPOSITE = "composite"
+
+    def __init__(self, seg, composite_ok=False):
         from . import gdt, standards
         items = []
+        if composite_ok:
+            items.append((self.COMPOSITE, "↰  Composite (shares the symbol above)"))
         for k, lab in gdt.CHARACTERISTICS:
             note = standards.characteristic_note(k)
             items.append((k, "%s  %s%s" % (GDT_SYMBOLS.get(k, ""), lab, ("  (%s)" % note) if note else "")))
-        self.char = ui.combo(items, seg.get("char", "position"), 150)
-        if not show_char:
-            # never setVisible(True) here: the combo has no parent yet, so it
-            # would open as its own window and close the pop-up at once
-            self.char.setVisible(False)
+        current = self.COMPOSITE if (composite_ok and seg.get("composite")) else seg.get("char", "position")
+        self.char = ui.combo(items, current, 150)
+        self.char.setToolTip("Geometric characteristic" + (
+            "; Composite: one symbol spanning this row and the one above (pattern-locating "
+            "above, feature-relating below)" if composite_ok else ""))
+        self.prefix = ui.field(seg.get("prefix", ""), 44, "", "Text before this row of the frame")
         self.dia = ui.toggle("⌀", seg.get("dia", True), "Diameter (cylindrical) zone")
         self.tol = ui.field(seg.get("tol", "0.05"), 52, tip="Tolerance")
         tm = standards.tolerance_modifiers()
@@ -1249,45 +1257,104 @@ class _SegmentRow:
             self.dmods.append(_mod_button(dm, (seg.get("datum_mods") or ["", "", ""])[i],
                                           "Click to change: " + " / ".join(
                                               MOD_LABELS[v].strip() or "none" for v in dm)))
+        self.suffix = ui.field(seg.get("suffix", ""), 44, "", "Text after this row of the frame")
 
     def widgets(self):
-        w = [self.char, self.dia, self.tol, self.mod]
+        w = [self.prefix, self.char, self.dia, self.tol, self.mod]
         for d, m in zip(self.datums, self.dmods):
             w += [d, m]
-        return w
+        return w + [self.suffix]
+
+    def is_composite(self):
+        return self.char.currentData() == self.COMPOSITE
 
     def value(self, char=None):
-        return {"char": char or self.char.currentData(), "tol": self.tol.text().strip() or "0.05",
-                "dia": self.dia.isChecked(), "mod": self.mod.value(),
-                "datums": [d.text().strip().upper() for d in self.datums],
-                "datum_mods": [m.value() for m in self.dmods]}
+        c = self.char.currentData()
+        v = {"char": char if c == self.COMPOSITE else c,
+             "tol": self.tol.text().strip() or "0.05",
+             "dia": self.dia.isChecked(), "mod": self.mod.value(),
+             "datums": [d.text().strip().upper() for d in self.datums],
+             "datum_mods": [m.value() for m in self.dmods]}
+        for k, f in (("prefix", self.prefix), ("suffix", self.suffix)):
+            if f.text().strip():
+                v[k] = f.text().strip()
+        return v
+
+
+# characters the palette types into the field the cursor was last in
+FRAME_SYMBOLS = [("⌀", "Diameter"), ("S⌀", "Spherical diameter"), ("SR", "Spherical radius"),
+                 ("CR", "Controlled radius"), ("R", "Radius"), ("□", "Square"),
+                 ("±", "Plus/minus"), ("°", "Degree"), ("⌴", "Counterbore"),
+                 ("⌵", "Countersink"), ("↧", "Depth"), ("↔", "Between"), ("▷", "Translation"),
+                 ("℄", "Centre line"), ("Ⓜ", "MMC"), ("Ⓛ", "LMC"), ("Ⓢ", "RFS"),
+                 ("Ⓟ", "Projected zone"), ("Ⓤ", "Unequally disposed"), ("Ⓕ", "Free state"),
+                 ("Ⓣ", "Tangent plane"), ("Ⓘ", "Independency"), ("ST", "Statistical"),
+                 ("CF", "Continuous feature"), ("X", "By (4X)")]
+FRAME_ROWS = 4          # rows a frame can have
 
 
 class FrameDialog(ui.Popover):
-    """Feature control frame as one compact row, like the frame itself.
-    '+ Segment' adds a composite or stacked second row."""
+    """Feature control frame as a grid, one line per frame row (Onshape's
+    Geometric tolerance box): text above, rows of prefix / symbol /
+    tolerance / datums / suffix, '+' for another row (Composite in its
+    symbol list shares the symbol above; any other symbol stacks), text
+    below, and a palette of drawing symbols."""
 
     last = {"char": "position", "tol": "0.05", "dia": True, "mod": "",
             "datums": ["A", "B", ""], "datum_mods": ["", "", ""], "count": ""}
 
     def __init__(self, parent=None, count="", start=None, rows=None):
         """``start``: an existing frame's settings to edit (else the last
-        ones used); ``rows``: its segments when it has two."""
+        ones used); ``rows``: its segments when it has more than one."""
         from . import standards
         self.std = standards.current()
         self.editing = start is not None
         super().__init__(("Edit tolerance frame (%s)" if start else "Tolerance frame (%s)")
                          % self.std, parent)
         last = start or self.last
-        self.row1 = _SegmentRow(last)
-        self.add_row(*self.row1.widgets())
-        self.count = ui.field(count or last.get("count", ""), 40, "6X",
-                              "Count above the frame (filled in when you click one of several holes)")
-        self.more = ui.toggle("+ Segment", False, "Second row: composite or stacked frame")
+        self._focus = None
+        self.upper = ui.field(count or last.get("count", ""), 160, "6X",
+                              "Text above the frame, e.g. 6X (filled in when you click one "
+                              "of several holes)")
+        self.add_row("Above", self.upper, stretch=True)
+        # the rows in one grid, so their fields line up under the headings
+        holder = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(holder)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(3)
+        grid.setVerticalSpacing(3)
+        for text, col, span in (("Prefix", 0, 1), ("Symbol", 1, 1), ("Tolerance", 2, 3),
+                                ("Datums", 5, 6), ("Suffix", 11, 1)):
+            grid.addWidget(QtWidgets.QLabel(text), 0, col, 1, span)
+        segs = [dict(s) for s in (rows or [])] or [dict(last)]
+        for r in range(1, len(segs)):
+            if "composite" not in segs[r]:
+                segs[r]["composite"] = bool(last.get("composite"))
+        self.rows = []
+        for r in range(FRAME_ROWS):
+            seg = segs[r] if r < len(segs) else {"tol": "0.02", "dia": True, "datums": ["A", "", ""],
+                                                 "composite": True}
+            row = _SegmentRow(seg, composite_ok=r > 0)
+            self.rows.append(row)
+            for col, w in enumerate(row.widgets()):
+                grid.addWidget(w, r + 1, col)
+        grid.setColumnStretch(12, 1)
+        self.box.addWidget(holder)
+        self.n = len(segs)
+        self._show_rows()
+        add = QtWidgets.QToolButton()
+        add.setText("+")
+        add.setToolTip("Another row: Composite shares the symbol above, any other symbol "
+                       "makes a stacked frame")
+        less = QtWidgets.QToolButton()
+        less.setText("−")
+        less.setToolTip("Remove the last row")
+        add.clicked.connect(lambda: self._rows(+1))
+        less.clicked.connect(lambda: self._rows(-1))
         self.opts = ui.toggle("Modifiers…", False,
                               "Zone modifiers, all around, between" +
                               (", CF" if standards.has_cf() else ""))
-        self.add_row("Count", self.count, self.more, self.opts, stretch=True)
+        self.add_row(add, less, self.opts, stretch=True)
         # zone modifiers and leader symbols, hidden until asked for
         zones = last.get("zones") or []
         self.z = {}
@@ -1327,17 +1394,44 @@ class FrameDialog(ui.Popover):
         self.opts.setChecked(self.zrow.isVisible())
         self.opts.toggled.connect(lambda on: (self.zrow.setVisible(on), self.lrow.setVisible(on),
                                               self.adjustSize()))
-        two = rows if rows and len(rows) > 1 else None
-        composite = bool(last.get("composite", True)) if two else True
-        self.kind = ui.combo([(True, "Composite"), (False, "Stacked")], composite, 100)
-        self.row2 = _SegmentRow(two[1] if two else {"tol": "0.02", "dia": True, "datums": ["A", "", ""]},
-                                show_char=bool(two) and not composite)
-        self.seg2 = self.add_row(self.kind, *self.row2.widgets())
-        self.seg2.setVisible(bool(two))
-        self.more.setChecked(bool(two))
-        self.kind.currentIndexChanged.connect(
-            lambda _i: self.row2.char.setVisible(not self.kind.currentData()))
-        self.more.toggled.connect(lambda on: (self.seg2.setVisible(on), self.adjustSize()))
+        self.lower = ui.field(last.get("lower", ""), 160, "",
+                              "Text below the frame, e.g. BOUNDARY or UNIT BASIS")
+        self.add_row("Below", self.lower, stretch=True)
+        # symbol palette: types into the field the cursor was last in
+        buttons = []
+        for sym, tip in FRAME_SYMBOLS:
+            bt = QtWidgets.QToolButton()
+            bt.setText(sym)
+            bt.setToolTip(tip)
+            bt.setFocusPolicy(QtCore.Qt.NoFocus)
+            bt.clicked.connect(lambda _c=False, s=sym: self._type(s))
+            buttons.append(bt)
+        half = (len(buttons) + 1) // 2
+        self.add_row(*buttons[:half], stretch=True)
+        self.add_row(*buttons[half:], stretch=True)
+        for e in self.findChildren(QtWidgets.QLineEdit):
+            e.installEventFilter(self)
+        self.focus_on = self.rows[0].tol
+
+    def eventFilter(self, obj, event):
+        if event.type() == QtCore.QEvent.FocusIn and isinstance(obj, QtWidgets.QLineEdit):
+            self._focus = obj
+        return False
+
+    def _type(self, text):
+        e = self._focus or self.lower
+        e.insert(text)
+        e.setFocus()
+
+    def _show_rows(self):
+        for r, row in enumerate(self.rows):
+            for w in row.widgets():
+                w.setVisible(r < self.n)     # in the grid already: no window of its own
+
+    def _rows(self, step):
+        self.n = max(1, min(FRAME_ROWS, self.n + step))
+        self._show_rows()
+        self.adjustSize()
 
     def exec_(self):
         return self.run()
@@ -1353,7 +1447,7 @@ class FrameDialog(ui.Popover):
         return self._choice()
 
     def _choice(self):
-        first = self.row1.value()
+        first = self.rows[0].value()
         first["std"] = self.std
         first["zones"] = [code for code, b in self.z.items() if b.isChecked()]
         if "U" in first["zones"]:
@@ -1361,18 +1455,23 @@ class FrameDialog(ui.Popover):
         if "P" in first["zones"] and self.proj.text().strip():
             first["proj"] = self.proj.text().strip()
         c = dict(first)
-        c["count"] = self.count.text().strip()
+        c["count"] = self.upper.text().strip()
+        if self.lower.text().strip():
+            c["lower"] = self.lower.text().strip()
         c["all_around"] = self.around.isChecked()
         c["cf"] = bool(self.cf is not None and self.cf.isChecked())
         between = [self.b1.text().strip().upper(), self.b2.text().strip().upper()]
         if all(between):
             c["between"] = between
-        FrameDialog.last = dict(c)
-        if self.more.isChecked():
-            composite = bool(self.kind.currentData())
-            second = self.row2.value(first["char"] if composite else None)
-            c["rows"] = [first, second]
-            c["composite"] = composite
+        FrameDialog.last = {k: v for k, v in c.items() if k not in ("prefix", "suffix", "lower")}
+        if self.n > 1:
+            rows = [first]
+            for r in range(1, self.n):
+                row = self.rows[r]
+                v = row.value(char=rows[-1]["char"])
+                v["composite"] = row.is_composite()
+                rows.append(v)
+            c["rows"] = rows
         return c
 
 
@@ -1433,6 +1532,8 @@ class ToleranceFrame:
                            "the frame goes. The leader stays attached when the view moves; "
                            "drag the frame to move it. Select a size dimension first to put "
                            "the frame under its value (e.g. position of a hole's axis). "
+                           "+ adds a row: Composite shares the symbol above, any other "
+                           "symbol stacks. Prefix, suffix, text above and below. "
                            "Modifiers… adds Ⓤ CZ Ⓟ Ⓕ Ⓣ, all around and between."}
 
     def IsActive(self):
