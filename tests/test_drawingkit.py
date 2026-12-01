@@ -1160,6 +1160,58 @@ class TestAnnotations(DocTest):
         t = self.annot.add_target(self.page, (x0 + x1) / 2, y1, "A1", "⌀3")
         self.assertEqual(sorted(t.EditableTexts), ["A1", "⌀3"])
 
+    def test_double_click_edits_a_frame_as_it_reads(self):
+        from DrawingKitTools import editing
+        fr = self.annot.add_frame(
+            self.page, (300, 230),
+            {"char": "position", "tol": "0.05", "dia": True, "mod": "MMC",
+             "datums": ["A", "B", ""], "datum_mods": ["", "", ""], "count": "6X", "tsize": 5.0})
+        self.assertTrue(editing.can_edit(fr))
+        # typed into with FreeCAD's editor: the box starts from what it reads
+        fr.EditableTexts = ["0.08", "A", "C", "4X"]
+        start, segs = editing.frame_start(fr)
+        self.assertEqual((start["tol"], start["datums"], start["count"]), ("0.08", ["A", "C", ""], "4X"))
+        self.assertEqual(len(segs), 1)
+        c = dict(start, tol="0.2", datums=["A", "B", "C"], count="")
+        c.pop("tsize")
+        editing.set_params(fr, c, drop=editing.FRAME_KEYS, label="GD&T position 0.2")
+        self.assertEqual(list(fr.EditableTexts), ["0.2", "A", "B", "C"])
+        self.assertEqual(fr.Label, "GD&T position 0.2")
+        self.assertEqual(self.annot._params(fr)["tsize"], 5.0)    # its text size kept
+
+    def test_double_click_frame_two_rows_to_one(self):
+        from DrawingKitTools import editing
+        fr = self.annot.add_frame(self.page, (300, 230), self._two_rows(True))
+        start, segs = editing.frame_start(fr)
+        self.assertEqual([s["tol"] for s in segs], ["0.25", "0.05"])
+        one = {"char": "flatness", "tol": "0.1", "dia": False, "mod": "",
+               "datums": ["", "", ""], "datum_mods": ["", "", ""], "count": ""}
+        editing.set_params(fr, one, drop=editing.FRAME_KEYS)
+        self.assertEqual(list(fr.EditableTexts), ["0.1"])
+        self.assertNotIn("rows", self.annot._params(fr))
+
+    def test_double_click_edits_datum_and_target(self):
+        from DrawingKitTools import editing
+        x0, y0, x1, y1 = core.view_box(self.right)
+        d = self.annot.add_datum(self.page, (x0 + x1) / 2, y0)
+        editing.set_params(d, {"letter": "D"}, label="Datum D")
+        self.assertEqual(list(d.EditableTexts), ["D"])
+        t = self.annot.add_target(self.page, (x0 + x1) / 2, y1, "A1", "")
+        editing.set_params(t, {"label": "B2", "size": "⌀4"})
+        self.assertEqual(sorted(t.EditableTexts), ["B2", "⌀4"])
+
+    def test_what_double_click_edits(self):
+        from DrawingKitTools import editing, hatching
+        x0, y0, x1, y1 = core.view_box(self.right)
+        n = self.annot.add_note(self.page, (60, 60), ["NOTE"])
+        d = self.annot.add_datum(self.page, (x0 + x1) / 2, y0)
+        self.assertTrue(editing.can_edit(n))
+        self.assertTrue(editing.can_edit(d))
+        self.assertFalse(editing.can_edit(self.front))          # views: TechDraw's own
+        lead = self.annot.leader_of(d)
+        if lead is not None:                                     # a leader edits its symbol
+            self.assertIs(editing.owner(lead), d)
+
     def test_hole_callout_count_for_frames(self):
         from DrawingKitTools import holes
         hs = holes.holes_seen_end_on(self.front)

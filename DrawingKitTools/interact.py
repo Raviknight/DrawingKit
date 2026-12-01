@@ -322,16 +322,16 @@ def field_spots(page):
     return out
 
 
-def empty_field_at(page, x, y):
-    """The empty title block field nearest page point (x, y), if the point
-    is where its text would go."""
+def field_at(page, x, y, empty_only=False):
+    """The title block field nearest page point (x, y), if the point is
+    where its text is (or would go)."""
     try:
         vals = dict(page.Template.EditableTexts)
     except Exception:
         return None
     best = None
     for name, fx, fy in field_spots(page):
-        if (vals.get(name) or "").strip():
+        if empty_only and (vals.get(name) or "").strip():
             continue                     # TechDraw's own click box is on it
         dx, dy = x - fx, y - fy
         if -25.0 <= dx <= 40.0 and -2.0 <= dy <= 5.0:
@@ -435,6 +435,14 @@ class DragAnywhere(QtCore.QObject):
                     from . import commands
                     QtCore.QTimer.singleShot(0, lambda: commands.edit_own_table(table))
                     return True
+                # anything else DrawingKit has a box for: the first click
+                # selected it (TechDraw's own double-click is held back)
+                from . import editing
+                obj = editing.picked(self.page)
+                if obj is not None:
+                    self.press, self.dragging = None, False
+                    QtCore.QTimer.singleShot(0, lambda: editing.edit(obj))
+                    return True
                 return False
             if t == QtCore.QEvent.MouseButtonPress:
                 self.press, self.dragging = None, False
@@ -452,10 +460,18 @@ class DragAnywhere(QtCore.QObject):
                     # the group's front view can't be moved by TechDraw at all
                     view = self._locked_view_at(pos)
                 if view is None:
-                    if not isinstance(self.gview.itemAt(pos), QtWidgets.QGraphicsRectItem):
-                        name = empty_field_at(self.page, x, y)
+                    on_box = isinstance(self.gview.itemAt(pos), QtWidgets.QGraphicsRectItem)
+                    name = field_at(self.page, x, y, empty_only=on_box)
+                    if not name and on_box and not self._on_text(x, y):
+                        name = field_at(self.page, x, y)
                         if name:
+                            # a filled field: TechDraw's click box would open
+                            # FreeCAD's one-line editor; the press is kept from
+                            # it and DrawingKit's title block form opens instead
                             self.field_press = (pos, name)
+                            return True
+                    if name:
+                        self.field_press = (pos, name)
                     return False
                 target = self._move_target(view)
                 self.press = (pos, (x, y), view, target, (float(target.X), float(target.Y)))
@@ -481,11 +497,10 @@ class DragAnywhere(QtCore.QObject):
                 start, name = self.field_press
                 self.field_press = None
                 if (pos - start).manhattanLength() < DRAG_THRESHOLD_PX:
-                    # an empty title block field: TechDraw gives it nothing to
-                    # click, so DrawingKit opens the same kind of box
+                    # a title block field: the title block form, cursor in it
                     from . import commands
                     page = self.page
-                    QtCore.QTimer.singleShot(0, lambda: commands.edit_template_field(page, name))
+                    QtCore.QTimer.singleShot(0, lambda: commands.edit_title_block(page, name))
                 return False
             if t == QtCore.QEvent.MouseButtonRelease and self.press is not None:
                 was_dragging = self.dragging

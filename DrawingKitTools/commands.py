@@ -1121,13 +1121,18 @@ class FrameDialog(ui.Popover):
     last = {"char": "position", "tol": "0.05", "dia": True, "mod": "",
             "datums": ["A", "B", ""], "datum_mods": ["", "", ""], "count": ""}
 
-    def __init__(self, parent=None, count=""):
+    def __init__(self, parent=None, count="", start=None, rows=None):
+        """``start``: an existing frame's settings to edit (else the last
+        ones used); ``rows``: its segments when it has two."""
         from . import standards
         self.std = standards.current()
-        super().__init__("Tolerance frame (%s)" % self.std, parent)
-        self.row1 = _SegmentRow(self.last)
+        self.editing = start is not None
+        super().__init__(("Edit tolerance frame (%s)" if start else "Tolerance frame (%s)")
+                         % self.std, parent)
+        last = start or self.last
+        self.row1 = _SegmentRow(last)
         self.add_row(*self.row1.widgets())
-        self.count = ui.field(count or self.last.get("count", ""), 40, "6X",
+        self.count = ui.field(count or last.get("count", ""), 40, "6X",
                               "Count above the frame (filled in when you click one of several holes)")
         self.more = ui.toggle("+ Segment", False, "Second row: composite or stacked frame")
         self.opts = ui.toggle("Modifiers…", False,
@@ -1135,7 +1140,6 @@ class FrameDialog(ui.Popover):
                               (", CF" if standards.has_cf() else ""))
         self.add_row("Count", self.count, self.more, self.opts, stretch=True)
         # zone modifiers and leader symbols, hidden until asked for
-        last = self.last
         zones = last.get("zones") or []
         self.z = {}
         tips = dict(ZONE_TIPS)
@@ -1174,10 +1178,14 @@ class FrameDialog(ui.Popover):
         self.opts.setChecked(self.zrow.isVisible())
         self.opts.toggled.connect(lambda on: (self.zrow.setVisible(on), self.lrow.setVisible(on),
                                               self.adjustSize()))
-        self.kind = ui.combo([(True, "Composite"), (False, "Stacked")], True, 100)
-        self.row2 = _SegmentRow({"tol": "0.02", "dia": True, "datums": ["A", "", ""]}, show_char=False)
+        two = rows if rows and len(rows) > 1 else None
+        composite = bool(last.get("composite", True)) if two else True
+        self.kind = ui.combo([(True, "Composite"), (False, "Stacked")], composite, 100)
+        self.row2 = _SegmentRow(two[1] if two else {"tol": "0.02", "dia": True, "datums": ["A", "", ""]},
+                                show_char=bool(two) and not composite)
         self.seg2 = self.add_row(self.kind, *self.row2.widgets())
-        self.seg2.setVisible(False)
+        self.seg2.setVisible(bool(two))
+        self.more.setChecked(bool(two))
         self.kind.currentIndexChanged.connect(
             lambda _i: self.row2.char.setVisible(not self.kind.currentData()))
         self.more.toggled.connect(lambda on: (self.seg2.setVisible(on), self.adjustSize()))
@@ -1186,6 +1194,16 @@ class FrameDialog(ui.Popover):
         return self.run()
 
     def choice(self):
+        if self.editing:
+            # editing a frame doesn't change the settings new frames start from
+            keep = dict(FrameDialog.last)
+            try:
+                return self._choice()
+            finally:
+                FrameDialog.last = keep
+        return self._choice()
+
+    def _choice(self):
         first = self.row1.value()
         first["std"] = self.std
         first["zones"] = [code for code, b in self.z.items() if b.isChecked()]
@@ -1783,37 +1801,12 @@ class FieldMapDialog(QtWidgets.QDialog):
         return True
 
 
-def edit_template_field(page, name):
-    """FreeCAD's 'Change Editable Field' box for an empty title block field
-    (TechDraw opens its own only for a field with text in it)."""
-    from . import titleblock as tb
-    labels = {k: lab for k, lab, _v in tb.fields(page)}
-    dlg = QtWidgets.QDialog(Gui.getMainWindow())
-    dlg.setWindowTitle("Change Editable Field")
-    lay = QtWidgets.QFormLayout(dlg)
-    edit = QtWidgets.QLineEdit(dict(page.Template.EditableTexts).get(name, ""))
-    edit.setMinimumWidth(260)
-    lay.addRow(labels.get(name, name) + ":", edit)
-    box = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok
-                                     | QtWidgets.QDialogButtonBox.Cancel)
-    box.accepted.connect(dlg.accept)
-    box.rejected.connect(dlg.reject)
-    lay.addRow(box)
-    if not (dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()):
-        return False
-    doc = page.Document
-    run_in_transaction(doc, "Change editable field", lambda: tb.set_fields(page, {name: edit.text()}))
-    doc.recompute()
-    redraw_template(page)
-    return True
-
-
 class TitleBlockDialog(QtWidgets.QDialog):
     """Every field of a page's title block in one form, with saving the
     fields that are the same on every drawing as your defaults or to a
     company file."""
 
-    def __init__(self, page, parent=None):
+    def __init__(self, page, parent=None, focus=None):
         from . import titleblock as tb
         super().__init__(parent or Gui.getMainWindow())
         self.tb, self.page = tb, page
@@ -1841,6 +1834,11 @@ class TitleBlockDialog(QtWidgets.QDialog):
             grid.addWidget(e, row, col + 1)
             self.edits[key] = e
         lay.addLayout(grid)
+        start = self.edits.get(focus) if focus else None
+        if start is not None:
+            # the field clicked on the sheet: cursor in it, its text selected
+            # (once the form is showing; focus set before then is lost)
+            QtCore.QTimer.singleShot(0, lambda: (start.setFocus(), start.selectAll()))
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Layout of this sheet:"))
         from . import blocks
@@ -2082,7 +2080,6 @@ class EditTitleBlock:
 
     def Activated(self):
         from . import titleblock as tb
-        doc = App.ActiveDocument
         page = target_page()
         if page is None:
             warn("Select the page (or a view on it) first.")
@@ -2090,54 +2087,62 @@ class EditTitleBlock:
         if not tb.fields(page):
             warn("This page's template has no fields to edit.")
             return
-        total = 0
-        for _ in range(10):          # the form reopens after each layout switch
-            dlg = TitleBlockDialog(page)
-            res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()
-            if not res:
-                break
-            if getattr(dlg, "refill", False):
-                redraw_template(page)
-                continue
-            vals = dlg.values()
-            want = dlg.switch_to or dlg.layout_combo.currentData()
-            tb.set_style_pref(dlg.new_combo.currentData())
-            cur = layout_key(page)
-            tol = (dlg.tol_table, dlg.units()) if dlg.tol_changed else None
+        edit_title_block(page)
 
-            def work():
-                changed = tb.set_fields(page, vals)
-                if tol is not None:
-                    if tb.block_tolerance_rows(page):
-                        tb.fill_block_tolerances(page, tol[0])   # rows in the title block
-                    else:
-                        from . import tables
-                        tables.set_tolerance_table(page, tol[0], tol[1])
-                        if tol[0]:
-                            core.make_room_for_tables(page)   # views off the new table
-                if want != cur:
-                    style_ = want if want.startswith("custom:") else \
-                        ("ansi" if want == "ansi" else "iso")
-                    ok_ = tb.set_template_variant(page, tol_row=(want == "iso_tol"), style_=style_)
-                    if not ok_:
-                        raise ValueError("That layout needs DrawingKit's own template, and room "
-                                         "for the block inside the sheet's frame (the ANSI "
-                                         "block needs 210 mm).")
-                    tb.set_fields(page, {k: v for k, v in vals.items() if k != "sheet_number"})
-                    if want.startswith("custom:") or cur.startswith("custom:"):
-                        core.make_room_for_tables(page)
-                if tb.match_tolerance_mode(page):    # size table or X.X values, not both
-                    tb.set_fields(page, {k: v for k, v in vals.items() if k != "sheet_number"})
-                return changed
-            try:
-                total += len(run_in_transaction(doc, "DrawingKit title block", work))
-            except ValueError as e:
-                warn(str(e))
-            doc.recompute()
+
+def edit_title_block(page, focus=None):
+    """The title block form; ``focus``: the field (template name) to put the
+    cursor in, e.g. the one clicked on the sheet."""
+    from . import titleblock as tb
+    doc = page.Document
+    total = 0
+    for _ in range(10):          # the form reopens after each layout switch
+        dlg = TitleBlockDialog(page, focus=focus)
+        res = dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()
+        if not res:
+            break
+        if getattr(dlg, "refill", False):
             redraw_template(page)
-            if res != 2:             # OK pressed: done
-                break
-        say("Title block: %d field(s) changed" % total)
+            continue
+        vals = dlg.values()
+        want = dlg.switch_to or dlg.layout_combo.currentData()
+        tb.set_style_pref(dlg.new_combo.currentData())
+        cur = layout_key(page)
+        tol = (dlg.tol_table, dlg.units()) if dlg.tol_changed else None
+
+        def work():
+            changed = tb.set_fields(page, vals)
+            if tol is not None:
+                if tb.block_tolerance_rows(page):
+                    tb.fill_block_tolerances(page, tol[0])   # rows in the title block
+                else:
+                    from . import tables
+                    tables.set_tolerance_table(page, tol[0], tol[1])
+                    if tol[0]:
+                        core.make_room_for_tables(page)   # views off the new table
+            if want != cur:
+                style_ = want if want.startswith("custom:") else \
+                    ("ansi" if want == "ansi" else "iso")
+                ok_ = tb.set_template_variant(page, tol_row=(want == "iso_tol"), style_=style_)
+                if not ok_:
+                    raise ValueError("That layout needs DrawingKit's own template, and room "
+                                     "for the block inside the sheet's frame (the ANSI "
+                                     "block needs 210 mm).")
+                tb.set_fields(page, {k: v for k, v in vals.items() if k != "sheet_number"})
+                if want.startswith("custom:") or cur.startswith("custom:"):
+                    core.make_room_for_tables(page)
+            if tb.match_tolerance_mode(page):    # size table or X.X values, not both
+                tb.set_fields(page, {k: v for k, v in vals.items() if k != "sheet_number"})
+            return changed
+        try:
+            total += len(run_in_transaction(doc, "DrawingKit title block", work))
+        except ValueError as e:
+            warn(str(e))
+        doc.recompute()
+        redraw_template(page)
+        if res != 2:             # OK pressed: done
+            break
+    say("Title block: %d field(s) changed" % total)
 
 
 class HoleTable:
@@ -2332,19 +2337,27 @@ class EditDimension:
         if not dims:
             warn("Select one or more dimensions on the page first.")
             return
-        try:
-            raw = dims[0].getRawValue()
-        except Exception:
-            raw = None
-        dlg = DimensionDialog(dimsmod.read_dimension(dims[0]), Gui.getMainWindow(), raw)
-        if not (dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()):
-            return
-        c = dlg.choice()
-        doc = App.ActiveDocument
-        run_in_transaction(doc, "DrawingKit edit dimension",
-                           lambda: [dimsmod.set_dimension(d, **c) for d in dims])
-        doc.recompute()
-        say("%d dimension(s) updated" % len(dims))
+        edit_dimensions(dims)
+
+
+def edit_dimensions(dims):
+    """Dimensions in DrawingKit's dimension box (the first one's settings
+    shown; all of them get the result)."""
+    from . import dims as dimsmod
+    try:
+        raw = dims[0].getRawValue()
+    except Exception:
+        raw = None
+    dlg = DimensionDialog(dimsmod.read_dimension(dims[0]), Gui.getMainWindow(), raw)
+    if not (dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()):
+        return False
+    c = dlg.choice()
+    doc = dims[0].Document
+    run_in_transaction(doc, "DrawingKit edit dimension",
+                       lambda: [dimsmod.set_dimension(d, **c) for d in dims])
+    doc.recompute()
+    say("%d dimension(s) updated" % len(dims))
+    return True
 
 
 class ShadedView:
@@ -3007,7 +3020,7 @@ class ChamferCallout:
             sym = run_in_transaction(doc, "DrawingKit chamfer", lambda: annot.add_note(
                 page, box, [text], anchor=anchor))
             doc.recompute()
-            say("Chamfer %s placed (a note: select it and press Note to edit)" % text)
+            say("Chamfer %s placed (a note: double-click it to edit)" % text)
 
         _two_click(page, "Click the chamfer edge,", "click where the text goes.", preview, done)
 
@@ -3015,10 +3028,11 @@ class ChamferCallout:
 class SurfaceDialog(ui.Popover):
     last = {"process": "remove", "ra": "Ra 3.2", "lay": "", "method": "", "all_around": False}
 
-    def __init__(self):
+    def __init__(self, start=None):
         from . import drafting
-        super().__init__("Surface texture")
-        l = self.last
+        super().__init__("Edit surface texture" if start else "Surface texture")
+        self.editing = start is not None
+        l = dict(self.last, **(start or {}))
         self.proc = ui.combo(drafting.SURF_PROCESS, l["process"], 190)
         self.ra = QtWidgets.QComboBox()
         self.ra.setEditable(True)
@@ -3039,7 +3053,8 @@ class SurfaceDialog(ui.Popover):
         c = {"process": self.proc.currentData(), "ra": self.ra.currentText().strip(),
              "lay": self.lay.currentData(), "method": self.method.text().strip(),
              "all_around": self.around.isChecked()}
-        SurfaceDialog.last = dict(c)
+        if not self.editing:
+            SurfaceDialog.last = dict(c)
         return c
 
 
@@ -3086,10 +3101,11 @@ class WeldDialog(ui.Popover):
     last = {"type": "fillet", "side": "arrow", "size": "a5", "length": "", "all_around": False,
             "field": False, "process": "", "iso_line": True}
 
-    def __init__(self):
+    def __init__(self, start=None):
         from . import drafting
-        super().__init__("Weld")
-        l = self.last
+        super().__init__("Edit weld" if start else "Weld")
+        self.editing = start is not None
+        l = dict(self.last, **(start or {}))
         self.kind = ui.combo(drafting.WELDS, l["type"], 130)
         self.side = ui.combo([("arrow", "Arrow side"), ("other", "Other side"), ("both", "Both sides")],
                              l["side"], 100)
@@ -3099,7 +3115,8 @@ class WeldDialog(ui.Popover):
         self.around = ui.toggle("○ All around", l["all_around"])
         self.field_ = ui.toggle("⚑ Field weld", l["field"], "Welded on site")
         from . import standards
-        self.iso = ui.toggle("ISO dashed line", standards.weld_dashed_line(),
+        self.iso = ui.toggle("ISO dashed line", l["iso_line"] if start and "iso_line" in start
+                             else standards.weld_dashed_line(),
                              "ISO 2553 system A identification line (AWS A2.4, used with ASME, has none)")
         self.process = ui.field(l["process"], 46, "111", "Process number in the tail (ISO 4063)")
         self.add_row(self.around, self.field_, self.iso, "Tail", self.process, stretch=True)
@@ -3110,7 +3127,8 @@ class WeldDialog(ui.Popover):
              "size": self.size.text().strip(), "length": self.length.text().strip(),
              "all_around": self.around.isChecked(), "field": self.field_.isChecked(),
              "iso_line": self.iso.isChecked(), "process": self.process.text().strip()}
-        WeldDialog.last = dict(c)
+        if not self.editing:
+            WeldDialog.last = dict(c)
         return c
 
 
@@ -3328,8 +3346,8 @@ class Note:
                 "MenuText": "Note",
                 "ToolTip": "Add a note: type the text (several lines are fine), pick its size "
                            "and font, then click where it goes. With Leader on, click the "
-                           "feature first, then the place for the text. Select a note and "
-                           "run this again to edit it."}
+                           "feature first, then the place for the text. Double-click a note "
+                           "(or select it and run this again) to edit it."}
 
     def IsActive(self):
         return App.ActiveDocument is not None and bool(pages(App.ActiveDocument))
@@ -3338,20 +3356,7 @@ class Note:
         from . import annot
         notes = [o for o in Gui.Selection.getSelection() if annot.is_note(o)]
         if notes:
-            sym = notes[0]
-            size, font = annot.text_style(sym)
-            dlg = NoteDialog(annot.note_text(sym), size, font, editing=True)
-            if not dlg.run():
-                return
-            c = dlg.choice()
-            doc = sym.Document
-
-            def edit():
-                annot.set_note_text(sym, c["text"])
-                annot.set_text_style(sym, c["size"], c["font"])
-            run_in_transaction(doc, "DrawingKit edit note", edit)
-            doc.recompute()
-            say("Note updated")
+            edit_note(notes[0])
             return
         page = target_page()
         if page is None:
@@ -3374,7 +3379,7 @@ class Note:
             sym = run_in_transaction(doc, "DrawingKit note", lambda: annot.add_note(
                 page, box, lines, anchor=anchor, size=c["size"], font=c["font"]))
             doc.recompute()
-            say("%s placed; drag it to move, select it and run Note again to edit" % sym.Label)
+            say("%s placed; drag it to move, double-click it to edit" % sym.Label)
 
         if c["leader"]:
             def preview(anchor, pt):
@@ -3386,6 +3391,25 @@ class Note:
         else:
             _one_click(page, "Click where the note goes.",
                        lambda pt: [("rect", pt[0], pt[1], w, h)], lambda pt: place(pt))
+
+
+def edit_note(sym):
+    """A DrawingKit note (or chamfer note) in the note box."""
+    from . import annot
+    size, font = annot.text_style(sym)
+    dlg = NoteDialog(annot.note_text(sym), size, font, editing=True)
+    if not dlg.run():
+        return False
+    c = dlg.choice()
+    doc = sym.Document
+
+    def edit():
+        annot.set_note_text(sym, c["text"])
+        annot.set_text_style(sym, c["size"], c["font"])
+    run_in_transaction(doc, "DrawingKit edit note", edit)
+    doc.recompute()
+    say("Note updated")
+    return True
 
 
 class TextStyle:
