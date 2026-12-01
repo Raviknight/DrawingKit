@@ -5881,3 +5881,29 @@ class TestExplodedView(DocTest):
         self.assertEqual(names, [i["name"] for i in drafting.bom_items([self.asm])])
         self.assertIn("Sub", names)
         self.assertNotIn("Pin", names)
+
+
+class TestSideHoleCallouts(DocTest):
+    """Holes seen from the side (radial holes in a turned part) get a leader
+    callout when asked for."""
+
+    def test_radial_holes_get_one_callout(self):
+        import Part
+        from DrawingKitTools import annot, holes
+        tube = Part.makeCylinder(8, 60, App.Vector(0, 0, 0), App.Vector(1, 0, 0)).cut(
+            Part.makeCylinder(4, 60, App.Vector(0, 0, 0), App.Vector(1, 0, 0)))
+        for x in (15, 45):
+            tube = tube.cut(Part.makeCylinder(1.5, 20, App.Vector(x, 0, -10), App.Vector(0, 0, 1)))
+        o = self.doc.addObject("Part::Feature", "Tube")
+        o.Shape = tube
+        self.doc.recompute()
+        page = core.create_page(self.doc, "A3", "Landscape")
+        d, x = core.orientation("Front")
+        v = core.insert_view(page, [o], d, x, (150, 150))
+        self.doc.recompute()
+        self.assertEqual(holes.add_callouts(page, v), [])          # end-on only: none here
+        made = holes.add_callouts(page, v, side=True)
+        self.assertEqual(len(made), 1)                               # not the bore down the axis
+        text = annot._params(made[0])["lines"][0]
+        self.assertTrue(text.startswith("4X "), text)              # through both walls, twice
+        self.assertIn("THRU", text)

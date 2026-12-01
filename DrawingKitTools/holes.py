@@ -841,11 +841,108 @@ def set_horizontal_text(dim):
     return True
 
 
-def add_callouts(page, view, holes=None):
-    """One callout per group of identical holes seen end-on in the view."""
-    shape = core.source_shape(view.Source)
-    holes = holes if holes is not None else holes_seen_end_on(view, shape)
+def _inside_view(view, local):
+    """True if a point (the view's unscaled coordinates) is drawn in the
+    view: inside a detail's circle, or inside the view's box."""
+    if view.isDerivedFrom("TechDraw::DrawViewDetail"):
+        return (local[0] ** 2 + local[1] ** 2) ** 0.5 <= float(view.Radius) + 1e-6
+    s = core.view_scale(view)
+    cx, cy = core.view_center(view)
+    x0, y0, x1, y1 = core.view_box(view)
+    px, py = cx + local[0] * s, cy + local[1] * s
+    return x0 - 1e-6 <= px <= x1 + 1e-6 and y0 - 1e-6 <= py <= y1 + 1e-6
+
+
+def _mouth(hole, shape):
+    """Where the hole opens on the outside: the centre of its end further
+    from the part's middle (a radial hole's outer end)."""
+    mid = App.Vector(shape.BoundBox.Center)
+    ends = [hole.centre + hole.axis * t for t in (hole.t0, hole.t1)]
+    return max(ends, key=lambda p: (p - mid).Length)
+
+
+def side_callouts(page, view, shape=None, gap=16.0):
+    """Leader notes for the holes the view sees from the side or at a
+    slant (radial holes in a turned part): one per group of identical
+    holes none of which is seen end-on here, pointing at the opening of
+    the one most square to the view, e.g. '3X ⌀2.4 THRU'. Only groups with
+    a hole drawn in the view (inside a detail's circle). Returns the notes."""
+    from . import annot
+    shape = shape or core.source_shape(view.Source)
+    d, _r, _u = core.view_axes(view)
+    every = find_holes(shape, view.Source)
+    end_on = {h.key() for h in every if abs(abs(h.axis.dot(d)) - 1.0) < 1e-6}
+    # the bore down a turned part's axis is dimensioned, not called out
+    try:
+        from . import hatching
+        pa = hatching.part_axis(shape)
+    except Exception:
+        pa = None
+    if pa is not None:
+        mid = App.Vector(shape.BoundBox.Center)
+        every = [h for h in every if not _same_line(h.centre, h.axis, mid, pa, tol=0.01 * shape.BoundBox.DiagonalLength)]
+    cx, cy = core.view_center(view)
+    s = core.view_scale(view)
     out = []
+    taken = []
+    for g in sorted(group_holes([h for h in every if h.key() not in end_on]),
+                    key=lambda g: -g[0].radius):
+        seen = []
+        for h in g:
+            p = _mouth(h, shape)
+            try:
+                local = core.model_to_local(view, p, shape)
+            except Exception:
+                continue
+            if _inside_view(view, local):
+                # the one opening towards the viewer, squarest to them, is
+                # the one seen best; one seen edge-on is a last choice
+                facing = (p - App.Vector(shape.BoundBox.Center)).dot(d) > 1e-6
+                seen.append(((0 if facing else 1), -abs(h.axis.dot(d)), local))
+        if not seen:
+            continue
+        _f, _s, local = min(seen, key=lambda t: (t[0], t[1]))
+        ax, ay = cx + local[0] * s, cy + local[1] * s
+        # the note out from the view's middle, past the others already placed
+        vx, vy = local[0], local[1]
+        n = (vx * vx + vy * vy) ** 0.5
+        ux, uy = (vx / n, vy / n) if n > 1e-9 else (0.7071, 0.7071)
+        # outside the view: past a detail's circle, or the view's box
+        if view.isDerivedFrom("TechDraw::DrawViewDetail"):
+            reach = float(view.Radius) * s
+        else:
+            x0, y0, x1, y1 = core.view_box(view)
+            reach = max(abs(x1 - cx), abs(x0 - cx), abs(y1 - cy), abs(y0 - cy))
+        # beside the view, level with the hole, on the hole's side (above
+        # and below are where captions and the other views are)
+        side = 1.0 if ux >= -1e-9 else -1.0
+        bx = cx + side * (reach + gap + 12.0)
+        by = ay
+        for t in taken:
+            if abs(bx - t[0]) < 30.0 and abs(by - t[1]) < 7.0:
+                by = t[1] + (7.0 if uy >= 0 else -7.0)
+        taken.append((bx, by))
+        text = fill_value(callout_text(g), g[0].radius * 2)
+        note = annot.add_note(page, (bx, by), [text], anchor=(ax, ay))
+        try:
+            annot.keep_clear(note, page)     # off the notes and dimensions there
+        except Exception:
+            pass
+        out.append(note)
+    return out
+
+
+def add_callouts(page, view, holes=None, side=False):
+    """One callout per group of identical holes seen end-on in the view;
+    with ``side``, also leader notes for the holes seen from the side or
+    at a slant (side_callouts)."""
+    shape = core.source_shape(view.Source)
+    if side and holes is None:
+        notes = side_callouts(page, view, shape)
+    else:
+        notes = []
+    holes = holes if holes is not None else holes_seen_end_on(view, shape)
+    out = notes
     used = []
     # labels must not land on other views (they would be hidden under them)
     boxes = []
