@@ -90,6 +90,34 @@ def is_limits(dim):
 
 def set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, lower=0.0,
                   basic=False, reference=False, nominal=None):
+    """Write the settings into the dimension (see _set_dimension). A
+    dimension drawn with its text on a reference line keeps its dimension
+    line where it was: the line sits at the end of that reference line,
+    so a wider text would otherwise move it onto the next feature."""
+    from . import standards
+    line = _referencing_line_x(dim)
+    _set_dimension(dim, before, after, decimals, tol, upper, lower, basic, reference, nominal)
+    try:
+        if line is not None and _referencing_line_x(dim) is not None:
+            standards._keep_line(dim, line)
+    except Exception:
+        pass
+    return dim
+
+
+def _referencing_line_x(dim):
+    vo = getattr(dim, "ViewObject", None)
+    try:
+        if vo is None or "Referencing" not in str(vo.StandardAndStyle):
+            return None
+        from . import standards
+        return standards._line_x(dim)
+    except Exception:
+        return None
+
+
+def _set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, lower=0.0,
+                   basic=False, reference=False, nominal=None):
     """Write the settings into the dimension. A basic dimension has no
     tolerance (it is the theoretically exact value), so ``basic`` wins.
     ``tol='limits'`` writes the largest and smallest size (from the

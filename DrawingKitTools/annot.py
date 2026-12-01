@@ -196,16 +196,61 @@ def _referencing_line(dim, a, b, lab, s, pts):
         dy = fs * 0.86 / s
         return App.Vector(a.x, lab.y - dy, 0), App.Vector(b.x, lab.y - dy, 0)
     try:
-        width = fonts.dimension_text_width(textlayer.dimension_text(dim), fs,
-                                           fonts.dimension_font(dim))
+        width = referencing_label_width(dim, (b - a).Length * s, s)
     except Exception:
         return a, b
-    half = (width / 2.0 + fs * 0.33) / s
+    # TechDraw: the reference line runs 12 line widths beyond the label's
+    # box (the text plus 0.2 x its size each side), and the dimension line
+    # meets the end nearer the second extension line's foot
+    half = (width / 2.0 + fs * 0.2 + 12.0 * _line_width(vo)) / s
     if abs(u.x) < 1e-6:
-        mid = sum(p.x for p in pts) / len(pts)
-        x = lab.x + half if abs(lab.x + half - mid) < abs(lab.x - half - mid) else lab.x - half
+        foot = _extension_foot(dim, s)
+        if foot is None:
+            foot = sum(p.x for p in pts) / len(pts)
+        x = lab.x + half if abs(lab.x + half - foot) < abs(lab.x - half - foot) else lab.x - half
         return App.Vector(x, a.y, 0), App.Vector(x, b.y, 0)
     return a, b
+
+
+def _line_width(vo):
+    try:
+        return float(getattr(vo.LineWidth, "Value", vo.LineWidth))
+    except Exception:
+        return 0.35
+
+
+def _extension_foot(dim, s):
+    """Local x (unscaled) of where TechDraw starts the dimension's second
+    extension line: the point it measures from on the second reference
+    (getLinearPoints gives it on the paper's scale)."""
+    try:
+        pts = dim.getLinearPoints()
+        return float(pts[1].x) / s
+    except Exception:
+        return None
+
+
+def referencing_label_width(dim, gap, s):
+    """Page width of a straight dimension's label as TechDraw draws it:
+    the value, then a stacked tolerance in its smaller text."""
+    from . import clearance, fonts, standards
+    fs = clearance._dim_font(dim)
+    font = fonts.dimension_font(dim)
+    text, stacked = standards._estimated_parts(dim, gap, s)
+    pre = ""
+    try:
+        spec = dim.FormatSpec or ""
+        pre = spec[:spec.index("%")] if "%" in spec else ""
+    except Exception:
+        pass
+    if pre and not text.startswith(pre):
+        text = pre + text
+    width = fonts.dimension_text_width(text, fs, font)
+    if stacked:
+        width += fonts.dimension_text_width(stacked, fs * standards.tolerance_size(), font)
+    # measured on TechDraw's labels: its text runs about a tenth narrower
+    # than the estimate, and the stacked part follows with no space
+    return width * 0.9
 
 
 def anchor_page(sym):

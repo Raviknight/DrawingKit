@@ -596,13 +596,14 @@ def _n(v, decimals=2):
     return t.rstrip("0").rstrip(".") if "." in t else t
 
 
-def value_spec(decimals=2):
+def value_spec(decimals=None):
     """TechDraw format for the measured diameter: '%.2w' drops trailing
     zeros like TechDraw's own dimensions, so a sheet reads consistently.
-    In inches it is '%.3f': three places, as inch drawings write them."""
+    In inches it is '%.3f': three places, as inch drawings write them
+    (``decimals`` sets the places in either unit)."""
     if _inch():
-        return "%.3f"
-    return "%%.%dw" % decimals
+        return "%%.%df" % (3 if decimals is None else decimals)
+    return "%%.%dw" % (2 if decimals is None else decimals)
 
 
 def _inch():
@@ -612,27 +613,37 @@ def _inch():
     return textlayer.values_unit() == "in"
 
 
-def _len(v, decimals=2):
+def _len(v, decimals=None):
     """A length typed into a callout (depth, counterbore or countersink
-    size), in the unit TechDraw writes the measured value in."""
+    size), in the unit TechDraw writes the measured value in: three
+    places in inches, up to two in mm, unless ``decimals`` says."""
     if _inch():
         from . import dims
-        t = "%.3f" % (v / 25.4)
+        t = "%.*f" % (3 if decimals is None else decimals, v / 25.4)
         return dims.drop_leading_zero(t) if dims.no_leading_zero() else t
-    return _n(v, decimals)
+    return _n(v, 2 if decimals is None else decimals)
 
 
-def fill_value(spec, value, decimals=2):
-    """The callout as printed: the measured value put into its format."""
-    return re.sub(r"%\.\d+[wf]", _len(value, decimals), spec, count=1)
+def fill_value(spec, value, decimals=None):
+    """The callout as printed: the measured value put into its format
+    (to the places the format asks for, unless ``decimals`` says)."""
+    m = re.search(r"%\.(\d+)[wf]", spec)
+    if m is None:
+        return spec
+    if decimals is None:
+        decimals = int(m.group(1))
+    return spec[:m.start()] + _len(value, decimals) + spec[m.end():]
 
 
-def callout_text(group, decimals=2):
+def callout_text(group, decimals=None, depth_decimals=None):
     """FormatSpec for TechDraw, ASME / ISO 129-1 style:
     '3X ⌀6.6 THRU', '⌀5 ↧ 10',
     '4X ⌀6.6 THRU ⌴ ⌀11 ↧ 6.4'  (counterbore),
     '⌀6.6 THRU SF ⌀16 ↧ 1'         (spotface),
-    '⌀6.6 THRU ⌵ ⌀12.4 X 90°'      (countersink)."""
+    '⌀6.6 THRU ⌵ ⌀12.4 X 90°'      (countersink).
+    ``decimals``: places for the diameters (default 2 in mm, dropping
+    trailing zeros, 3 in inches); ``depth_decimals`` the same for depths."""
+    dd = depth_decimals
     h = group[0]
     count = ("%dX " % len(group)) if len(group) > 1 else ""
     if h.thread:
@@ -644,18 +655,18 @@ def callout_text(group, decimals=2):
         else:
             spec = "%s%s %s %s %s%s %s %s" % (
                 count, name, DEPTH_SYMBOL,
-                _len((tdepth + h.lead) if tdepth is not None else h.shown_depth, decimals),
-                diameter_sign(), value_spec(decimals), DEPTH_SYMBOL, _len(h.shown_depth, decimals))
+                _len((tdepth + h.lead) if tdepth is not None else h.shown_depth, dd),
+                diameter_sign(), value_spec(decimals), DEPTH_SYMBOL, _len(h.shown_depth, dd))
     else:
         spec = "%s%s%s" % (count, diameter_sign(), value_spec(decimals))
         if h.through:
             spec += " THRU"
         else:
-            spec += " %s %s" % (DEPTH_SYMBOL, _len(h.shown_depth, decimals))
+            spec += " %s %s" % (DEPTH_SYMBOL, _len(h.shown_depth, dd))
     if h.cbore:
         dia, depth = h.cbore
         spec += " %s %s%s %s %s" % (SPOTFACE if h.spotface else COUNTERBORE, diameter_sign(),
-                                    _len(dia, decimals), DEPTH_SYMBOL, _len(depth, decimals))
+                                    _len(dia, decimals), DEPTH_SYMBOL, _len(depth, dd))
     if h.csink:
         dia, ang = h.csink
         spec += " %s %s%s X %g°" % (COUNTERSINK, diameter_sign(), _len(dia, decimals), round(ang, 1))
@@ -784,7 +795,8 @@ def _place_callout(page, view, group, shape, used, clearance=10.0, min_gap=35.0,
     return hole, 45.0, _label_offset(view, hole, 45.0, shape, clearance)
 
 
-def add_callout(page, view, group, shape=None, used_angles=None, clearance=10.0, boxes=None):
+def add_callout(page, view, group, shape=None, used_angles=None, clearance=10.0, boxes=None,
+                decimals=None, depth_decimals=None):
     """Diameter dimension on one hole of the group, labelled for all of it.
 
     The label sits just outside the view's outline, in a direction no other
@@ -801,7 +813,7 @@ def add_callout(page, view, group, shape=None, used_angles=None, clearance=10.0,
     dim.Type = "Diameter"
     dim.MeasureType = "Projected"
     dim.References2D = [(view, edge)]
-    dim.FormatSpec = callout_text(group)
+    dim.FormatSpec = callout_text(group, decimals, depth_decimals)
     if "%" not in dim.FormatSpec:
         dim.Arbitrary = True        # e.g. 'M6x1-6H THRU': text as written
     page.addView(dim)
@@ -861,7 +873,7 @@ def _mouth(hole, shape):
     return max(ends, key=lambda p: (p - mid).Length)
 
 
-def side_callouts(page, view, shape=None, gap=16.0):
+def side_callouts(page, view, shape=None, gap=16.0, decimals=None, depth_decimals=None):
     """Leader notes for the holes the view sees from the side or at a
     slant (radial holes in a turned part): one per group of identical
     holes none of which is seen end-on here, pointing at the opening of
@@ -922,7 +934,7 @@ def side_callouts(page, view, shape=None, gap=16.0):
             if abs(bx - t[0]) < 30.0 and abs(by - t[1]) < 7.0:
                 by = t[1] + (7.0 if uy >= 0 else -7.0)
         taken.append((bx, by))
-        text = fill_value(callout_text(g), g[0].radius * 2)
+        text = fill_value(callout_text(g, decimals, depth_decimals), g[0].radius * 2)
         note = annot.add_note(page, (bx, by), [text], anchor=(ax, ay))
         try:
             annot.keep_clear(note, page)     # off the notes and dimensions there
@@ -932,13 +944,14 @@ def side_callouts(page, view, shape=None, gap=16.0):
     return out
 
 
-def add_callouts(page, view, holes=None, side=False):
+def add_callouts(page, view, holes=None, side=False, decimals=None, depth_decimals=None):
     """One callout per group of identical holes seen end-on in the view;
     with ``side``, also leader notes for the holes seen from the side or
-    at a slant (side_callouts)."""
+    at a slant (side_callouts). ``decimals`` / ``depth_decimals``: places
+    for the diameters / depths (see callout_text)."""
     shape = core.source_shape(view.Source)
     if side and holes is None:
-        notes = side_callouts(page, view, shape)
+        notes = side_callouts(page, view, shape, decimals=decimals, depth_decimals=depth_decimals)
     else:
         notes = []
     holes = holes if holes is not None else holes_seen_end_on(view, shape)
@@ -961,7 +974,8 @@ def add_callouts(page, view, holes=None, side=False):
     # bigger holes first: they usually sit in the middle and need the space
     for g in sorted(group_holes(holes), key=lambda g: -g[0].radius):
         try:
-            out.append(add_callout(page, view, g, shape, used, boxes=boxes))
+            out.append(add_callout(page, view, g, shape, used, boxes=boxes,
+                                   decimals=decimals, depth_decimals=depth_decimals))
         except ValueError:
             continue  # hidden in this view (no circle drawn)
     return out

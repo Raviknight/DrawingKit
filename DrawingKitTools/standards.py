@@ -266,8 +266,6 @@ def keep_text_clear(dim):
     gap = hi - lo
     lx, ly = cx + float(dim.X), cy + float(dim.Y)
     t = lx * ux + ly * uy
-    if t < lo - 0.5 or t > hi + 0.5:
-        return False                       # outside already
     try:
         fs = clearance._dim_font(dim)
         font = fonts.dimension_font(dim)
@@ -275,7 +273,7 @@ def keep_text_clear(dim):
         adj = tolerance_size()
         width = fonts.dimension_text_width(text, fs, font)
         if stacked:
-            width += fonts.dimension_text_width(" " + stacked, fs * adj, font)
+            width += fonts.dimension_text_width(stacked, fs * adj, font)
     except Exception:
         return False
     style = text_style(dim)
@@ -284,17 +282,70 @@ def keep_text_clear(dim):
     along = "Oriented" in style or abs(ux) >= abs(uy)
     height = fs * max(1.5, 2.4 * adj) if stacked else fs * 1.5
     size = width if along else height
+    half = size / 2.0 + ARROW_ROOM
+    if t < lo - 0.5 or t > hi + 0.5:
+        # outside already: only make sure the text clears the extension line
+        if along and "Oriented" not in style:
+            inner = size / 2.0 + 1.0
+            if lo - inner < t < lo - 0.5:
+                new_t = lo - inner
+            elif hi + 0.5 < t < hi + inner:
+                new_t = hi + inner
+            else:
+                return False
+            dim.X = float(dim.X) + ux * (new_t - t)
+            dim.Y = float(dim.Y) + uy * (new_t - t)
+            return True
+        return False
     if "Oriented" in style:
         need = size + 1.0                  # above the line: the arrows don't meet it
     else:
-        need = size + 2 * ARROW_ROOM       # on the line, between the arrows
-    if need <= gap:
+        # on the line: TechDraw always draws each arrow with a tail twice
+        # the arrow's length, across the text if it is in the way
+        need = size + 0.4 * fs + 4.0 * _arrow_size(dim) + 1.0
+    if need <= gap and (along or not _level_text_on_view(dim, view, lx, ly, width, height)):
         return False                       # it fits
-    half = (width / 2.0 if along else height / 2.0) + ARROW_ROOM
     new_t = lo - half if t - lo <= hi - t else hi + half
     dim.X = float(dim.X) + ux * (new_t - t)
     dim.Y = float(dim.Y) + uy * (new_t - t)
     return True
+
+
+def _arrow_size(dim):
+    vo = getattr(dim, "ViewObject", None)
+    try:
+        return float(getattr(vo.Arrowsize, "Value", vo.Arrowsize))
+    except Exception:
+        pass
+    import FreeCAD as App
+    try:
+        v = App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/Dimensions") \
+            .GetFloat("ArrowSize", 3.5)
+        return v if v > 0 else 3.5
+    except Exception:
+        return 3.5
+
+
+def _level_text_on_view(dim, view, lx, ly, width, height, gap=1.0):
+    """True if level text centred on an up-and-down dimension line beside
+    a view (the line itself off the view) would run onto that view."""
+    from . import core
+    page = view.findParentPage() if hasattr(view, "findParentPage") else None
+    if page is None:
+        return False
+    box = (lx - width / 2.0 - gap, ly - height / 2.0, lx + width / 2.0 + gap, ly + height / 2.0)
+    for v in core.part_views(page):
+        try:
+            b = core.view_box(v)
+        except Exception:
+            continue
+        if b is None:
+            continue
+        if b[0] <= lx <= b[2] and b[1] <= ly <= b[3]:
+            continue                       # placed inside this view on purpose
+        if box[0] < b[2] and box[2] > b[0] and box[1] < b[3] and box[3] > b[1]:
+            return True
+    return False
 
 
 def fit_text_style(dim):
@@ -343,17 +394,39 @@ def _line_x(dim):
         return None
     if abs(ux) > 1e-6:
         return None
-    return x0
+    drawn = _drawn_line_x(dim)
+    return drawn if drawn is not None else x0
+
+
+def _drawn_line_x(dim):
+    """Page x of the up-and-down dimension line as TechDraw last drew it
+    (redrawn now; on screen only). None when it can't be read."""
+    from . import core
+    try:
+        import FreeCAD as App
+        if not App.GuiUp:
+            return None
+        dim.touch()
+        dim.recompute()
+        a = dim.getArrowPositions()
+        if len(a) < 2 or abs(a[0].x - a[1].x) > 1e-6 or (a[0] - a[1]).Length < 1e-9:
+            return None
+        view = dim.References2D[0][0]
+        cx, _cy = core.view_center(view)
+        return cx + float(a[0].x) * core.view_scale(view)
+    except Exception:
+        return None
 
 
 def _keep_line(dim, before):
     """Slide the text sideways so the dimension line stays where it was
     when the style changes (a datum or frame on it stays on it, and the
     line doesn't jump onto the part)."""
-    after = _line_x(dim)
-    if before is None or after is None or abs(after - before) < 1e-6:
-        return
-    dim.X = float(dim.X) + (before - after)
+    for _ in range(2):          # the second pass corrects any estimate left over
+        after = _line_x(dim)
+        if before is None or after is None or abs(after - before) < 0.05:
+            return
+        dim.X = float(dim.X) + (before - after)
 
 
 def apply_to_page(page):

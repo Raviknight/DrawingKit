@@ -5907,3 +5907,98 @@ class TestSideHoleCallouts(DocTest):
         text = annot._params(made[0])["lines"][0]
         self.assertTrue(text.startswith("4X "), text)              # through both walls, twice
         self.assertIn("THRU", text)
+
+    def test_callout_places_can_be_asked_for(self):
+        import Part
+        from DrawingKitTools import annot, holes
+        tube = Part.makeCylinder(8, 60, App.Vector(0, 0, 0), App.Vector(1, 0, 0)).cut(
+            Part.makeCylinder(4, 60, App.Vector(0, 0, 0), App.Vector(1, 0, 0)))
+        tube = tube.cut(Part.makeCylinder(1.5875, 20, App.Vector(30, 0, -10), App.Vector(0, 0, 1)))
+        o = self.doc.addObject("Part::Feature", "Tube")
+        o.Shape = tube
+        self.doc.recompute()
+        page = core.create_page(self.doc, "A3", "Landscape")
+        d, x = core.orientation("Front")
+        v = core.insert_view(page, [o], d, x, (150, 150))
+        self.doc.recompute()
+        made = holes.add_callouts(page, v, side=True, decimals=3)
+        self.assertIn("3.175 THRU", annot._params(made[0])["lines"][0])
+        self.assertEqual(holes.fill_value("⌀%.3f THRU", 3.175), "⌀3.175 THRU")
+        self.assertEqual(holes.fill_value("⌀%.2w THRU", 3.175), "⌀3.17 THRU")
+
+
+class TestForgeBatch6(DocTest):
+    """Forge's problems 11-13 (1 December, second pass)."""
+
+    def _tall(self, page):
+        import Part
+        part = self.doc.addObject("Part::Feature", "Tall")
+        part.Shape = Part.makeBox(100, 30, 43.6)
+        self.doc.recompute()
+        g = core.add_standard_views(page, [part])
+        self.doc.recompute()
+        return g.Anchor
+
+    def _dim(self, page, view, kind, pick):
+        from DrawingKitTools import dimrefs
+        vs = list(dimrefs._all(view, "Vertex"))
+        a, b = pick(vs)
+        d = self.doc.addObject("TechDraw::DrawViewDimension", "Dim")
+        d.Type = kind
+        page.addView(d)
+        d.References2D = [(view, "Vertex%d" % a[0]), (view, "Vertex%d" % b[0])]
+        self.doc.recompute()
+        return d
+
+    def test_level_text_beside_a_view_goes_past_the_end(self):
+        from DrawingKitTools import annot, dims, standards
+        page = core.create_page(self.doc, "A3", "Landscape")
+        v = self._tall(page)
+        d = self._dim(page, v, "DistanceY",
+                      lambda vs: (min(vs, key=lambda t: (t[1].Point.y, -t[1].Point.x)),
+                                  max(vs, key=lambda t: (t[1].Point.y, t[1].Point.x))))
+        real = standards.text_style
+        try:
+            standards.text_style = lambda dim: "ASME Inlined"
+            dims.set_dimension(d, decimals=2, tol="deviation", upper=0.0, lower=0.02)
+            cx, cy = core.view_center(v)
+            b = core.view_box(v)
+            p0, p1, _u = annot.dimension_ends(d)
+            mid = (p0[1] + p1[1]) / 2.0 - cy
+            d.X, d.Y = b[2] + 6.0 - cx, mid          # line 6 mm beside the view
+            self.assertTrue(standards.keep_text_clear(d))
+            self.assertGreater(abs(float(d.Y) - mid), 10.0)      # past an end
+            d.X, d.Y = b[2] + 40.0 - cx, mid         # well clear: text stays
+            self.assertFalse(standards.keep_text_clear(d))
+        finally:
+            standards.text_style = real
+
+    def test_short_dimension_leaves_room_for_the_arrow_tails(self):
+        import Part
+        from DrawingKitTools import standards
+        page = core.create_page(self.doc, "A3", "Landscape")
+        from DrawingKitTools import annot
+        part = self.doc.addObject("Part::Feature", "Bar")
+        part.Shape = Part.makeBox(8, 10, 10)
+        self.doc.recompute()
+        v = core.insert_view(page, [part], App.Vector(0, 0, 1), App.Vector(1, 0, 0), (130, 150))
+        self.doc.recompute()
+        d = self._dim(page, v, "DistanceX",
+                      lambda vs: (min(vs, key=lambda t: (t[1].Point.x, t[1].Point.y)),
+                                  max(vs, key=lambda t: (t[1].Point.x, -t[1].Point.y))))
+        d.FormatSpec = "%.1f"
+        p0, p1, _u = annot.dimension_ends(d)
+        span = p1[0] - p0[0]
+        cx, cy = core.view_center(v)
+        real, real_arrow = standards.text_style, standards._arrow_size
+        try:
+            standards.text_style = lambda dim: "ASME Inlined"
+            # TechDraw draws each arrow with a tail twice its length, across
+            # the text if it is in the way: arrows a quarter of the span
+            # long leave no room for it, small ones do
+            for arrow, thrown in ((span / 4.0, True), (1.0, False)):
+                standards._arrow_size = lambda dim, a=arrow: a
+                d.X, d.Y = (p0[0] + p1[0]) / 2.0 - cx, 12.0
+                self.assertEqual(standards.keep_text_clear(d), thrown, arrow)
+        finally:
+            standards.text_style, standards._arrow_size = real, real_arrow
