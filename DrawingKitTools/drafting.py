@@ -390,6 +390,14 @@ WELDS = [("fillet", "◺ Fillet"), ("v", "V  V-butt"), ("square", "‖ Square bu
          ("edge", "∥ Edge / flare")]
 
 
+def _dashed_default():
+    try:
+        from . import standards
+        return bool(standards.weld_dashed_line())
+    except Exception:
+        return True
+
+
 def add_weld(page, x, y, params, box=None):
     kind, view, local, vbox = annot.attach_point(page, x, y)
     if kind == "view":
@@ -399,6 +407,10 @@ def add_weld(page, x, y, params, box=None):
             x, y = annot.view_point(view, local)
     off = (15.0, 12.0) if box is None else (box[0] - x, box[1] - y)
     p = dict(params)
+    if "iso_line" not in p:
+        # ISO 2553's dashed identification line; none under AWS A2.4 (ASME)
+        from . import standards
+        p["iso_line"] = bool(standards.weld_dashed_line())
     return annot._new(page, "weld", "Weld %s %s" % (p.get("type", ""), p.get("size", "")), p,
                       kind, view, local if kind == "view" else (x, y), off,
                       avoid="default" if box is None else "explicit")
@@ -445,7 +457,7 @@ def draw_weld(sk, anchor, box, p, values):
     annot.draw_arrow(sk, anchor, (bx, by))
     side = p.get("side", "arrow")
     cx = bx + (L * 0.45 if right else -L * 0.45)
-    if p.get("iso_line", True) and side != "both":
+    if p.get("iso_line", _dashed_default()) and side != "both":
         # dashed line on the side the symbol is NOT on (ISO 2553 system A)
         dy = 1.6 * k if side == "arrow" else -1.6 * k
         sk.line((bx + (2 * k if right else -2 * k), by + dy), (x_end, by + dy), 0.25, dash=True)

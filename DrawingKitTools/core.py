@@ -1563,10 +1563,27 @@ def section_side(sec):
     d, right, up = view_axes(base)
     sd = App.Vector(sec.Direction)
     sd.normalize()
-    for side in ("Right", "Left", "Up", "Down"):
-        if (sd - _section_vectors(base, side)[0]).Length < 1e-6:
-            return side
-    return None
+    first = base_first_angle(base)
+    # sections made before third-angle sheets got their own orientation
+    # were oriented first-angle: recognise those too; where both readings
+    # fit, the side the section actually sits on decides
+    found = []
+    for convention in (first, True):
+        for side in ("Right", "Left", "Up", "Down"):
+            if side not in found and \
+                    (sd - _section_vectors(base, side, convention)[0]).Length < 1e-6:
+                found.append(side)
+    if len(found) > 1:
+        try:
+            bx, by = view_center(base)
+            sx, sy = view_center(sec)
+            at = placement_side((bx, by), (sx, sy))
+            for side in found:
+                if _SIDES[side] == at:
+                    return side
+        except Exception:
+            pass
+    return found[0] if found else None
 
 
 def realign_sections(page, extras):
@@ -2156,16 +2173,34 @@ def view_box(view):
     return (x - w * s / 2.0, y - h * s / 2.0, x + w * s / 2.0, y + h * s / 2.0)
 
 
-def _section_vectors(base, direction):
-    """TechDraw's rules (DrawViewSection::getCSFromBase) for a named direction."""
-    d, right, up = view_axes(base)
-    if direction == "Right":
-        return -right, d
-    if direction == "Left":
-        return right, -d
-    if direction == "Up":
-        return -up, right
-    return up, right  # Down
+_SIDES = {"Right": (1, 0), "Left": (-1, 0), "Up": (0, 1), "Down": (0, -1)}
+
+
+def base_first_angle(base):
+    """True if the view ``base`` is drawn in first-angle projection."""
+    try:
+        group = parent_group(base) if base.isDerivedFrom("TechDraw::DrawProjGroupItem") else None
+        if group is not None:
+            return is_first_angle(group)
+        page = base.findParentPage()
+        return page_first_angle(page) if page is not None else True
+    except Exception:
+        return True
+
+
+def _section_vectors(base, direction, first=None):
+    """Direction and X direction of a section placed on the ``direction``
+    side of ``base``: oriented like the projected view placed there.
+
+    First angle (ISO): the section is seen in the direction its arrows
+    point, from beyond the cut (TechDraw's own DrawViewSection::
+    getCSFromBase). Third angle (ASME Y14.3): seen from the side it is
+    placed on, arrows pointing away from it, so a section placed under a
+    plan view reads like the front view (top up), not upside down."""
+    if first is None:
+        first = base_first_angle(base)
+    return projected_directions(base.Direction, base.XDirection,
+                                shown_side(_SIDES[direction], first))
 
 
 def _new_section(page, base, letter, type_id="TechDraw::DrawViewSection"):
@@ -2560,11 +2595,29 @@ def model_to_local(view, point, shape=None):
     TechDraw centres a view on the bounding-box centre of its source shape
     (corrected by view_offset where TechDraw's drawing says otherwise).
     """
+    base, (ax, ay) = detail_base(view)
+    if base is not None:
+        # a detail is its base view's drawing round the anchor point, put at
+        # the detail's centre (and scaled by its own scale)
+        bx, by = model_to_local(base, point, shape)
+        return bx - ax, by - ay
     shape = shape or source_shape(view.Source)
     d, right, up = view_axes(view)
     v = App.Vector(point) - shape_centre(shape, d)
     ox, oy = view_offset(view, shape)
     return v.dot(right) + ox, v.dot(up) + oy
+
+
+def detail_base(view):
+    """(base view, anchor (x, y) in the base's unscaled coordinates) of a
+    detail view; (None, (0, 0)) for any other view."""
+    if not view.isDerivedFrom("TechDraw::DrawViewDetail"):
+        return None, (0.0, 0.0)
+    base = getattr(view, "BaseView", None)
+    if base is None:
+        return None, (0.0, 0.0)
+    a = view.AnchorPoint
+    return base, (float(a.x), float(a.y))
 
 
 def model_to_page(view, point, shape=None):
@@ -2576,10 +2629,17 @@ def model_to_page(view, point, shape=None):
 
 def page_to_model(view, px, py, shape=None):
     """Page point -> 3D point on the plane through the part's middle."""
-    shape = shape or source_shape(view.Source)
-    d, right, up = view_axes(view)
     cx, cy = view_center(view)
     s = view_scale(view)
+    base, (ax, ay) = detail_base(view)
+    if base is not None:
+        # the same spot in the base view's own coordinates
+        lx, ly = (px - cx) / s + ax, (py - cy) / s + ay
+        bcx, bcy = view_center(base)
+        bs = view_scale(base)
+        return page_to_model(base, bcx + lx * bs, bcy + ly * bs, shape)
+    shape = shape or source_shape(view.Source)
+    d, right, up = view_axes(view)
     ox, oy = view_offset(view, shape)
     return shape_centre(shape, d) + right * ((px - cx) / s - ox) + up * ((py - cy) / s - oy)
 
@@ -3251,7 +3311,33 @@ def _plan_marks(view, keep=None):
                  if any(abs(m[0] - cx) < 1e-3 and abs(m[1] - cy) < 1e-3 for cx, cy in visible)]
     segs, circles = plan_center_marks(marks, OVERSHOOT / view_scale(view))
     segs.extend(lines)
+    base, _a = detail_base(view)
+    if base is not None:
+        # a detail shows only what is inside its circle
+        R = float(view.Radius)
+        segs = [c for c in (clip_to_circle(s, R) for s in segs) if c is not None]
+        circles = [c for c in circles if math.hypot(c[0], c[1]) + c[2] <= R + 1e-6]
     return segs, circles
+
+
+def clip_to_circle(seg, R):
+    """The part of segment ((x0, y0), (x1, y1)) inside the circle of radius
+    R round the origin, or None."""
+    (x0, y0), (x1, y1) = seg
+    dx, dy = x1 - x0, y1 - y0
+    a = dx * dx + dy * dy
+    if a < 1e-18:
+        return seg if math.hypot(x0, y0) <= R else None
+    b = 2.0 * (x0 * dx + y0 * dy)
+    c = x0 * x0 + y0 * y0 - R * R
+    disc = b * b - 4.0 * a * c
+    if disc <= 0:
+        return None
+    r = math.sqrt(disc)
+    t0, t1 = max(0.0, (-b - r) / (2 * a)), min(1.0, (-b + r) / (2 * a))
+    if t1 - t0 < 1e-9:
+        return None
+    return ((x0 + dx * t0, y0 + dy * t0), (x0 + dx * t1, y0 + dy * t1))
 
 
 def _planned_keys(segs, circles):

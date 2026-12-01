@@ -26,6 +26,8 @@ COUNTERBORE = "⌴"   # ⌴  ASME Y14.5 / ISO 129-1
 COUNTERSINK = "⌵"   # ⌵
 SPOTFACE = "SF"
 SPOTFACE_RATIO = 0.2       # a counterbore shallower than this x its diameter is a spotface
+CBORE_MAX = 3.0            # a coaxial bore wider than this x the hole is a recess of its own
+                           # (counterbores and spotfaces run to about 2.5 x the hole)
 
 
 class Hole:
@@ -38,7 +40,7 @@ class Hole:
         self.cbore = None         # (diameter, depth) of a counterbore / spotface
         self.spotface = False
         self.csink = None         # (diameter at the surface, included angle)
-        self.thread = None        # (designation e.g. 'M6 - 6H', thread depth or None)
+        self.thread = None        # (designation e.g. 'M6x1-6H', thread depth or None)
 
     def key(self):
         """What makes two holes 'the same' for counting (3X ...)."""
@@ -180,16 +182,28 @@ def _countersinks(shape):
     return out
 
 
+def _ends_on(hole, point, tol=1e-3):
+    """True if one end of ``hole`` lies at ``point`` (on its axis)."""
+    return any((hole.centre + hole.axis * t - point).Length < tol for t in (hole.t0, hole.t1))
+
+
 def _merge_coaxial(holes, cones):
     """A hole with a wider, blind, coaxial bore at one end is a counterbore
     (or a spotface if shallow); a cone at one end is a countersink. The
-    wider bore is folded into the hole instead of being a hole of its own."""
+    wider bore is folded into the hole instead of being a hole of its own.
+
+    Not folded: a bore more than CBORE_MAX times the hole's diameter (a
+    recess with a port at its centre, not a counterbore), and a cone whose
+    wide end runs into a bore of its own size (the drill point of a deeper
+    hole breaking into a smaller one, not a countersink)."""
     used = set()
     for h in sorted(holes, key=lambda x: x.radius):
         if id(h) in used:
             continue
         for big in holes:
             if big is h or id(big) in used or big.radius <= h.radius + TOL or big.through:
+                continue
+            if big.radius > CBORE_MAX * h.radius:
                 continue
             if not _same_line(h.centre, h.axis, big.centre, big.axis):
                 continue
@@ -208,6 +222,10 @@ def _merge_coaxial(holes, cones):
                 continue
             if abs(narrow_r - h.radius) > 1e-3:
                 continue
+            if any(o is not h and abs(o.radius - wide_r) < 1e-3
+                   and _same_line(o.centre, o.axis, apex, axis) and _ends_on(o, wide_c)
+                   for o in holes):
+                continue        # the wide end opens into a bore: a drill point, not a countersink
             h.csink = (wide_r * 2, ang)
             break
     return [h for h in holes if id(h) not in used]
@@ -263,13 +281,13 @@ def _hole_features(objs):
 
 
 def thread_designation(feat):
-    """'M6 - 6H' (ISO coarse: pitch left out), 'M8x1 - 6H', '1/4-20 UNC - 2B'..."""
+    """'M6x1-6H', 'M5x0.8-6H', 'M8x1-6H' (ISO 965-1 / ASME Y14.6: the pitch
+    written for coarse threads too, the tolerance class joined by a
+    hyphen), '1/4-20 UNC-2B' (ASME B1.1)..."""
     size = str(feat.ThreadSize)
     ttype = str(feat.ThreadType)
-    if ttype == "ISOMetricProfile":
-        size = size.split("x")[0]                       # coarse pitch is implied
-    elif ttype == "ISOMetricFineProfile":
-        size = size.replace(".0", "") if size.endswith(".0") else size
+    if ttype in ("ISOMetricProfile", "ISOMetricFineProfile"):
+        size = _metric_size(feat, size)
     elif ttype in ("UNC", "UNF", "UNEF"):
         # ASME B1.1: size, threads per inch, series and class: '1/4-20 UNC-2B'
         tpi = _threads_per_inch(feat, size, ttype)
@@ -280,8 +298,36 @@ def thread_designation(feat):
         size = "%s %s" % (ttype, size)
     cls = str(getattr(feat, "ThreadClass", "") or "")
     if cls and cls != "None":
-        size = "%s - %s" % (size, cls)
+        size = "%s-%s" % (size, cls)
     return size
+
+
+# ISO 261 coarse pitches, for when the Hole feature doesn't say
+_ISO_COARSE = {1: 0.25, 1.2: 0.25, 1.4: 0.3, 1.6: 0.35, 1.8: 0.35, 2: 0.4, 2.5: 0.45, 3: 0.5,
+               3.5: 0.6, 4: 0.7, 5: 0.8, 6: 1.0, 7: 1.0, 8: 1.25, 10: 1.5, 12: 1.75, 14: 2.0,
+               16: 2.0, 18: 2.5, 20: 2.5, 22: 2.5, 24: 3.0, 27: 3.0, 30: 3.5, 33: 3.5, 36: 4.0,
+               39: 4.0, 42: 4.5, 45: 4.5, 48: 5.0, 52: 5.0, 56: 5.5, 60: 5.5, 64: 6.0}
+
+
+def _metric_size(feat, size):
+    """'M5x0.8' from a Hole feature's size ('M5', 'M5x0.8', 'M8x1.0'):
+    the pitch from the feature, its size name or the ISO coarse series."""
+    m = re.match(r"\s*M\s*([\d.]+)\s*(?:[xX×]\s*([\d.]+))?", size)
+    if not m:
+        return size
+    nominal = float(m.group(1))
+    pitch = float(m.group(2)) if m.group(2) else 0.0
+    if pitch <= 0:
+        try:
+            tp = getattr(feat, "ThreadPitch", 0.0)
+            pitch = float(getattr(tp, "Value", tp))
+        except Exception:
+            pitch = 0.0
+    if pitch <= 0:
+        pitch = _ISO_COARSE.get(nominal if not nominal.is_integer() else int(nominal), 0.0)
+    if pitch <= 0:
+        return "M%s" % _n(nominal, 2)
+    return "M%sx%s" % (_n(nominal, 2), _n(pitch, 3))
 
 
 # threads per inch, ASME B1.1, for when the Hole feature doesn't say
@@ -402,15 +448,15 @@ def callout_text(group, decimals=2):
     h = group[0]
     count = ("%dX " % len(group)) if len(group) > 1 else ""
     if h.thread:
-        # tapped: 'M6 - 6H THRU', or the drill then the thread for a blind
-        # hole: '⌀5.00 ↧ 15.00 M6 - 6H ↧ 12.00' (ASME / ISO 6410 order)
+        # tapped: 'M6x1-6H THRU', or for a blind hole the thread and its
+        # depth first, then the tap drill: 'M5x0.8-6H ↧ 12 ⌀4.2 ↧ 14'
         name, tdepth = h.thread
         if h.through:
             spec = "%s%s THRU" % (count, name)
         else:
-            spec = "%s%s%s %s %s %s %s %s" % (
-                count, diameter_sign(), value_spec(decimals), DEPTH_SYMBOL, _len(h.depth, decimals),
-                name, DEPTH_SYMBOL, _len(tdepth if tdepth is not None else h.depth, decimals))
+            spec = "%s%s %s %s %s%s %s %s" % (
+                count, name, DEPTH_SYMBOL, _len(tdepth if tdepth is not None else h.depth, decimals),
+                diameter_sign(), value_spec(decimals), DEPTH_SYMBOL, _len(h.depth, decimals))
     else:
         spec = "%s%s%s" % (count, diameter_sign(), value_spec(decimals))
         if h.through:
@@ -568,7 +614,7 @@ def add_callout(page, view, group, shape=None, used_angles=None, clearance=10.0,
     dim.References2D = [(view, edge)]
     dim.FormatSpec = callout_text(group)
     if "%" not in dim.FormatSpec:
-        dim.Arbitrary = True        # e.g. 'M6 - 6H THRU': text as written
+        dim.Arbitrary = True        # e.g. 'M6x1-6H THRU': text as written
     page.addView(dim)
     from . import fonts
     fonts.style_dimension(dim)

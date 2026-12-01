@@ -3285,7 +3285,8 @@ class WeldSymbol:
     def GetResources(self):
         return {"Pixmap": icon("DrawingKit_Weld.svg"),
                 "MenuText": "Weld symbol",
-                "ToolTip": "ISO 2553 weld symbol: type, side, size and length, all-around, "
+                "ToolTip": "Weld symbol, ISO 2553 (or AWS A2.4 on ASME sheets: no dashed "
+                           "identification line): type, side, size and length, all-around, "
                            "field weld and process. Click the joint, then where the reference "
                            "line goes. Follows the view."}
 

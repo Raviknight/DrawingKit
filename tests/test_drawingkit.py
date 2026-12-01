@@ -669,6 +669,50 @@ class TestInsertView(DocTest):
         self.assertEqual(sorted(v.Name for v in extras), sorted([iso.Name, own.Name]))
 
 
+class TestSectionProjection(DocTest):
+    """A section is oriented like the projected view on its side: first angle
+    as TechDraw does it, third angle (ASME) seen from the side it sits on."""
+
+    def _plan_and_cut(self, proj):
+        page = core.create_page(self.doc, "A3", "Landscape")
+        page.ProjectionType = proj
+        d, x = core.orientation("Top")
+        top = core.insert_view(page, [self.box], d, x, (130, 200), scale=1.0)
+        core.parent_group(top).ProjectionType = proj
+        self.doc.recompute()
+        cx, cy = core.view_center(top)
+        sec = core.add_cut_section(page, top, [(cx - 80, cy), (cx + 80, cy)], (cx, cy - 90))
+        self.doc.recompute()
+        return sec
+
+    def test_third_angle_section_under_a_plan_reads_like_the_front(self):
+        sec = self._plan_and_cut("Third angle")
+        d, x, up = core.view_axes(sec)
+        self.assertTrue(d.isEqual(App.Vector(0, -1, 0), 1e-9), d)    # looking as the front view
+        self.assertTrue(up.isEqual(App.Vector(0, 0, 1), 1e-9), up)   # top up, not upside down
+        self.assertEqual(core.section_side(sec), "Down")
+
+    def test_first_angle_unchanged(self):
+        sec = self._plan_and_cut("First angle")
+        d, x, up = core.view_axes(sec)
+        self.assertTrue(d.isEqual(App.Vector(0, 1, 0), 1e-9), d)     # TechDraw's own rule
+        self.assertEqual(core.section_side(sec), "Down")
+
+    def test_weld_line_follows_the_standard(self):
+        from DrawingKitTools import drafting, standards
+        page = core.create_page(self.doc, "A3", "Landscape")
+        old = standards.setting()
+        try:
+            for std, dashed in (("ASME", False), ("ISO", True)):
+                standards.set_setting(std)
+                w = drafting.add_weld(page, 100, 100, {"type": "fillet", "side": "arrow",
+                                                       "size": "5", "length": ""})
+                self.assertEqual(w.DrawingKitParams.count('"iso_line": %s' % str(dashed).lower()),
+                                 1, std)
+        finally:
+            standards.set_setting(old)
+
+
 class TestCenterMarks(DocTest):
     def setUp(self):
         super().setUp()
@@ -894,6 +938,38 @@ class TestHoles(DocTest):
         self.assertIn("⌀%.2w THRU", texts)
         self.assertTrue(any(t.startswith("⌀%.2w ↧ 4") for t in texts), texts)
 
+    def test_drill_point_into_a_smaller_hole_is_no_countersink(self):
+        import Part
+        # a Ø3 through hole; from the top a Ø4.2 tap drill 14 deep whose
+        # 118° point runs into it
+        blk = Part.makeBox(20, 20, 20)
+        r, depth = 2.1, 14.0
+        cone_h = (r - 1.5) / math.tan(math.radians(59))
+        tool = Part.makeCylinder(1.5, 30, App.Vector(10, 10, -5))
+        tool = tool.fuse(Part.makeCylinder(r, depth, App.Vector(10, 10, 20 - depth)))
+        tool = tool.fuse(Part.makeCone(1.5, r, cone_h, App.Vector(10, 10, 20 - depth - cone_h)))
+        hs = self.holes.find_holes(blk.cut(tool))
+        texts = sorted(self.holes.callout_text([h]) for h in hs)
+        self.assertFalse(any("⌵" in t for t in texts), texts)
+        self.assertIn("⌀%.2w THRU", texts)
+        self.assertTrue(any(t.startswith("⌀%.2w ↧ 14") for t in texts), texts)
+
+    def test_recess_with_a_port_is_no_spotface(self):
+        import Part
+        # a Ø8 recess 1 deep with a Ø1 port through its centre
+        blk = Part.makeBox(20, 20, 10)
+        tool = Part.makeCylinder(4, 2, App.Vector(10, 10, 9)).fuse(
+            Part.makeCylinder(0.5, 20, App.Vector(10, 10, -5)))
+        hs = self.holes.find_holes(blk.cut(tool))
+        texts = sorted(self.holes.callout_text([h]) for h in hs)
+        self.assertEqual(texts, ["⌀%.2w THRU", "⌀%.2w ↧ 1"])
+        # a real spotface (2.4 x the hole) is still one
+        tool = Part.makeCylinder(8, 2, App.Vector(10, 10, 9)).fuse(
+            Part.makeCylinder(3.3, 20, App.Vector(10, 10, -5)))
+        hs = self.holes.find_holes(blk.cut(tool))
+        self.assertEqual(len(hs), 1)
+        self.assertTrue(hs[0].spotface)
+
     def test_callouts_on_top_view(self):
         dims = self.holes.add_callouts(self.page, self.top)
         self.doc.recompute()
@@ -1036,6 +1112,45 @@ class TestDetail(DocTest):
         self.assertLess(hole[0].Curve.Center.Length, 1e-3)    # hole in the middle
         # the next section/detail letter skips A
         self.assertEqual(core.next_free_letter(core.used_letters(self.doc)), "B")
+        # model points map onto the detail round its anchor (the hole is its centre)
+        lx, ly = core.model_to_local(det, App.Vector(0, 17, 6))
+        self.assertAlmostEqual(lx, 0.0, places=2)
+        self.assertAlmostEqual(ly, 0.0, places=2)
+        px, py = core.model_to_page(det, App.Vector(0, 17, 6))
+        self.assertAlmostEqual(px, float(det.X), places=2)
+        self.assertAlmostEqual(py, float(det.Y), places=2)
+        back = core.page_to_model(det, float(det.X) + 2.0 * det.Scale, float(det.Y))
+        self.assertAlmostEqual(back.x, 2.0, places=2)
+        self.assertAlmostEqual(back.y, 17.0, places=2)
+
+    def test_detail_callouts_and_clipped_centre_marks(self):
+        from DrawingKitTools import holes
+        part = coupon(self.doc)
+        page = core.create_page(self.doc, "A3", "Landscape")
+        g = core.add_standard_views(page, [part], front=FRONT)
+        self.doc.recompute()
+        top = g.getItemByLabel("Top")
+        hx, hy = core.model_to_page(top, App.Vector(0, 17, 6))
+        det = core.add_detail(page, top, (hx, hy), 6 * core.view_scale(top), (300, 200))
+        self.doc.recompute()
+        spin_event_loop(3.0)
+        made = holes.add_callouts(page, det)
+        self.assertEqual(len(made), 1)
+        self.assertTrue(made[0].FormatSpec.startswith("3X"), made[0].FormatSpec)
+        n = core.add_center_marks(det)
+        self.assertGreater(n, 0)
+        R = float(det.Radius)
+        for tag in det.DrawingKitCenterMarks:
+            ce = det.getCosmeticEdge(tag)
+            for p in (ce.Start, ce.End):
+                self.assertLessEqual(math.hypot(p.x, p.y), R + 1e-6)
+
+    def test_clip_to_circle(self):
+        self.assertIsNone(core.clip_to_circle(((5, 5), (6, 6)), 1.0))
+        (a, b) = core.clip_to_circle(((-5, 0), (5, 0)), 2.0)
+        self.assertAlmostEqual(a[0], -2.0)
+        self.assertAlmostEqual(b[0], 2.0)
+        self.assertEqual(core.clip_to_circle(((-0.5, 0), (0.5, 0)), 2.0), ((-0.5, 0.0), (0.5, 0.0)))
 
     def test_detail_follows_fit_to_page(self):
         part = coupon(self.doc)
@@ -3022,7 +3137,9 @@ class TestThreads(DocTest):
         view = [v for v in core.part_views(page) if holes.holes_seen_end_on(v)][0]
         hs = holes.holes_seen_end_on(view)
         texts = sorted(holes.callout_text(gr) for gr in holes.group_holes(hs))
-        self.assertEqual(texts, ["2X M6 - 6H THRU", "⌀%.2w ↧ 15 M8 - 6H ↧ 12"])
+        # ISO 965-1: pitch written for coarse threads too, class after a
+        # hyphen; a blind hole: the thread and its depth, then the tap drill
+        self.assertEqual(texts, ["2X M6x1-6H THRU", "M8x1.25-6H ↧ 12 ⌀%.2w ↧ 15"])
         made = holes.add_callouts(page, view)
         self.doc.recompute()
         thru = [d for d in made if "THRU" in d.FormatSpec][0]
@@ -3056,7 +3173,11 @@ class TestThreads(DocTest):
             pass
         f = F()
         f.ThreadType, f.ThreadSize, f.ThreadClass = "ISOMetricFineProfile", "M8x1.0", "6H"
-        self.assertEqual(holes.thread_designation(f), "M8x1 - 6H")
+        self.assertEqual(holes.thread_designation(f), "M8x1-6H")
+        f.ThreadType, f.ThreadSize = "ISOMetricProfile", "M5"
+        self.assertEqual(holes.thread_designation(f), "M5x0.8-6H")       # ISO 261 coarse
+        f.ThreadSize = "M1.6"
+        self.assertEqual(holes.thread_designation(f), "M1.6x0.35-6H")
         f.ThreadType, f.ThreadSize, f.ThreadClass = "UNC", "1/4", "2B"
         self.assertEqual(holes.thread_designation(f), "1/4-20 UNC-2B")      # ASME B1.1
         f.ThreadType, f.ThreadSize, f.ThreadClass = "UNF", "#10", "3B"
