@@ -520,6 +520,16 @@ def tolerance_values(data, rows):
     elif data.get("angular"):
         ang = data["angular"][0][2]
     room = rows - (1 if ang else 0)
+    if len(lin) > room:
+        # too many ranges: first join neighbours with the same tolerance
+        # (ISO 2768-m: 0.5-3 and 3-6 are both ±0.1, so 0.5-6 ±0.1)
+        joined = []
+        for a, b, t in lin:
+            if joined and joined[-1][2] == t and joined[-1][1] == a:
+                joined[-1] = [joined[-1][0], b, t]
+            else:
+                joined.append([a, b, t])
+        lin = joined
     if len(lin) > room and room > 0:
         # too many ranges: keep the first ones, last one open-ended
         lin = lin[:room]
@@ -976,8 +986,60 @@ def preset_blank():
     return new_design("Blank", 180.0, 40.0)
 
 
+METRIC_NAME = "Metric tolerances"
+METRIC_ROWS = 5                  # four size ranges and the angles
+
+
+def preset_metric():
+    """DrawingKit's block for millimetre sheets: the general requirements in
+    a compact column on the left (projection, tolerance standard, units,
+    finish, general profile, and the tolerances by size range beside them),
+    the drawing's own fields on the right. 180 mm wide, like the ISO block,
+    so it fits every sheet down to A4 portrait."""
+    d = new_design(METRIC_NAME, WIDE, 40.0)
+    lw, sw, head = 66.0, 30.0, 5.0          # left column, its first part, heading
+    rh = (40.0 - head) / METRIC_ROWS
+    C = [cell(0, 0, lw, head, "text", text="TOLERANCES UNLESS OTHERWISE SPECIFIED", size=2.3,
+              bold=True, align="centre"),
+         cell(0, head, sw, rh, "projection"),
+         cell(0, head + rh, sw, rh, "field", field="general_tolerances", text="ISO 2768-m",
+              size=2.8, bold=True, align="centre"),
+         cell(0, head + 2 * rh, sw, rh, "field", label="DIMENSIONS IN", field="units", text="MM",
+              size=2.6, bold=True, align="centre"),
+         cell(0, head + 3 * rh, sw, rh, "field", label="SURFACE FINISH", field="finish",
+              text="Ra 0.8", size=2.6, bold=True, align="centre"),
+         # ASME-style general profile ('⌓ 0.5 A B C'): blank unless filled in
+         cell(0, head + 4 * rh, sw, rh, "field", label="GENERAL PROFILE", field="general_profile",
+              size=2.6, bold=True, align="centre"),
+         cell(sw, head, lw - sw, 40.0 - head, "tolerance", size=3.0, bold=True,
+              rows=METRIC_ROWS)]
+    x, r = lw, 10.0
+    for row, x0, x1, label, name, default, size, bold, align in (
+            (0, 0, 84, "OWNER / COMPANY", "legal_owner_1", "", 3.5, True, "left"),
+            (0, 84, 114, "SCALE", "scale", "1 : 1", 3.5, False, "centre"),
+            (1, 0, 114, "TITLE", "title", "", 5.0, True, "left"),
+            (2, 0, 46, "MATERIAL", "part_material", "", 3.2, False, "left"),
+            (2, 46, 80, "DRAWN BY", "creator", "", 3.2, False, "left"),
+            (2, 80, 114, "APPROVED BY", "approval_person", "", 3.2, False, "left"),
+            (3, 0, 46, "DRAWING NO.", "drawing_number", "", 3.5, True, "left"),
+            (3, 46, 74, "DATE", "date_of_issue", "", 3.0, False, "centre"),
+            (3, 74, 90, "REV", "revision_index", "A", 3.5, True, "centre"),
+            (3, 90, 114, "SHEET", "sheet_number", "1 / 1", 3.2, False, "centre")):
+        C.append(cell(x + x0, row * r, x1 - x0, r, "field", label=label, field=name, text=default,
+                      size=size, bold=bold, align=align))
+    d["cells"] = C
+    return d
+
+
+# ready-made designs that come with DrawingKit (a saved one of the same
+# name, yours or the company's, takes over)
+BUILTIN = {slug(METRIC_NAME): preset_metric}
+METRIC = "custom:" + slug(METRIC_NAME)
+
+
 PRESETS = [("Blank 180 x 40", preset_blank), ("Copy of DrawingKit ISO", preset_iso),
            ("Copy of DrawingKit ASME", preset_asme),
+           ("Metric tolerances (DrawingKit's)", preset_metric),
            ("Tolerances by size + logo", preset_size_table),
            ("Notes + inch tolerances", preset_notes)]
 
@@ -997,9 +1059,9 @@ def company_dir():
 
 
 def designs():
-    """{slug: (design, path, 'mine'|'company')}; yours win over the company's
-    of the same name."""
-    out = {}
+    """{slug: (design, path, 'builtin'|'mine'|'company')}; yours win over the
+    company's of the same name, and both over DrawingKit's own."""
+    out = {k: (clean(fn()), "", "builtin") for k, fn in BUILTIN.items()}
     for where, folder in (("company", company_dir()), ("mine", user_dir())):
         if not folder or not os.path.isdir(folder):
             continue
@@ -1041,7 +1103,7 @@ def save(d, where="mine"):
 def delete(key):
     ds = designs()
     hit = ds.get(key)
-    if hit:
+    if hit and hit[1]:
         os.remove(hit[1])
         return hit[1]
     return None

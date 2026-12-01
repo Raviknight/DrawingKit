@@ -17,6 +17,7 @@ import tempfile as _tempfile
 _NO_DEFAULTS = os.path.join(_tempfile.mkdtemp(), "no_defaults.json")
 _titleblock.user_file = lambda: _NO_DEFAULTS
 _titleblock.company_file = lambda: ""
+_REAL_STYLE = _titleblock.style
 _titleblock.style = lambda: "iso"
 _titleblock.wants_tolerance_row = lambda: False
 from DrawingKitTools import blocks as _blocks
@@ -3974,10 +3975,14 @@ class TestTitleBlockDesigns(DocTest):
     def test_tolerance_rows_from_a_saved_table(self):
         from DrawingKitTools import tables
         v = self.blocks.tolerance_values(dict(tables.iso2768("m"), angle_all="1°"), 6)
-        self.assertEqual(v["tolsize_r1"], "0.5-3")
+        self.assertEqual(v["tolsize_r1"], "0.5-6")         # 0.5-3 and 3-6 are both ±0.1
         self.assertEqual(v["tolsize_t1"], "±0.1")
-        self.assertEqual(v["tolsize_r5"], ">120")         # the rest in one open-ended row
+        self.assertEqual((v["tolsize_r5"], v["tolsize_t5"]), (">400", "±0.8"))   # the rest
         self.assertEqual((v["tolsize_r6"], v["tolsize_t6"]), ("∠", "±1°"))
+        v = self.blocks.tolerance_values(tables.iso2768("m"), 5)      # the metric block
+        self.assertEqual([(v["tolsize_r%d" % i], v["tolsize_t%d" % i]) for i in range(1, 6)],
+                         [("0.5-6", "±0.1"), ("6-30", "±0.2"), ("30-120", "±0.3"),
+                          (">120", "±0.5"), ("∠", "±1°")])
 
     def test_svg_has_fields_logo_and_upright_text(self):
         b = self.blocks
@@ -4021,10 +4026,10 @@ class TestTitleBlockDesigns(DocTest):
         self.assertEqual(tb.block_tolerance_rows(page), 6)
         self.assertIsNone(tables.tolerance_table(page))
         texts = dict(page.Template.EditableTexts)
-        self.assertEqual(texts["tolsize_t3"], "±0.2")
+        self.assertEqual(texts["tolsize_t2"], "±0.2")
         self.assertTrue(texts["sheet_number"].endswith("OF 1"))
         data = tb.block_tolerance_data(page)
-        self.assertEqual(data["linear"][0], ["0.5", "3", "±0.1"])
+        self.assertEqual(data["linear"][0], ["0.5", "6", "±0.1"])
         self.assertEqual(data["angle_all"], "±1°")
         # saved again with a new caption: the open sheet follows, keeping its values
         tb.set_fields(page, {"drawing_number": "D-77"})
@@ -5410,3 +5415,90 @@ class TestSerrations(DocTest):
         self.assertFalse(serrations.is_simplified(face))
         self.assertIsNone(self.doc.getObject(st["note"]))
         self.assertFalse(serrations.is_simplified(end))
+
+class TestMetricBlock(unittest.TestCase):
+    """DrawingKit's metric title block: the general requirements and the
+    tolerances by size in a compact column, the default for new ISO sheets."""
+
+    def setUp(self):
+        self.doc = App.newDocument("MetricBlock")
+
+    def tearDown(self):
+        App.closeDocument(self.doc.Name)
+
+    def test_design(self):
+        from DrawingKitTools import blocks as b
+        d = b.preset_metric()
+        self.assertEqual((d["width"], d["height"]), (180.0, 40.0))
+        self.assertEqual(b.problems(d), [])
+        kinds = [c["kind"] for c in d["cells"]]
+        self.assertEqual(kinds.count("tolerance"), 1)
+        self.assertEqual(kinds.count("projection"), 1)
+        f = b.field_names(d)
+        for name in ("general_tolerances", "units", "finish", "general_profile", "title",
+                     "drawing_number", "sheet_number", "tolsize_r5", "tolsize_t5"):
+            self.assertIn(name, f)
+        prof = [c for c in d["cells"] if c["field"] == "general_profile"][0]
+        self.assertEqual(prof["text"], "")                  # blank unless filled in
+        fin = [c for c in d["cells"] if c["field"] == "finish"][0]
+        self.assertEqual(fin["text"], "Ra 0.8")
+        self.assertIn(b.slug(b.METRIC_NAME), b.designs())
+        self.assertEqual(b.designs()[b.slug(b.METRIC_NAME)][2], "builtin")
+        self.assertIsNone(b.delete(b.slug(b.METRIC_NAME)))  # can't be deleted
+        from DrawingKitTools import templates
+        for size, orient in (("A4", "Portrait"), ("A3", "Landscape"), ("A0", "Landscape")):
+            self.assertTrue(templates.fits(b.METRIC, size, orient))
+
+    def test_auto_style_is_the_metric_block(self):
+        from DrawingKitTools import blocks, standards
+        p = App.ParamGet(_titleblock.PREFS)
+        old = p.GetString(_titleblock.STYLE_PREF, "")
+        try:
+            p.SetString(_titleblock.STYLE_PREF, "auto")
+            want = "ansi" if standards.is_asme() else blocks.METRIC
+            self.assertEqual(_REAL_STYLE(), want)
+            p.SetString(_titleblock.STYLE_PREF, "ISO")
+            self.assertEqual(_REAL_STYLE(), "iso")
+        finally:
+            p.SetString(_titleblock.STYLE_PREF, old)
+
+    def test_new_sheet_gets_iso2768m_rows(self):
+        from DrawingKitTools import blocks, tables
+        page = core.create_page(self.doc, "A3", "Landscape", style=blocks.METRIC)
+        self.assertEqual(_titleblock.page_style(page), blocks.METRIC)
+        self.assertIsNone(tables.tolerance_table(page))          # nothing floating on the sheet
+        t = dict(page.Template.EditableTexts)
+        rows = [(t["tolsize_r%d" % i], t["tolsize_t%d" % i]) for i in range(1, 6)]
+        self.assertEqual(rows, [("0.5-6", "±0.1"), ("6-30", "±0.2"), ("30-120", "±0.3"),
+                                (">120", "±0.5"), ("∠", "±1°")])
+        self.assertEqual(t["finish"], "Ra 0.8")
+        self.assertEqual(t["general_profile"], "")
+        self.assertEqual(t["general_tolerances"], "ISO 2768-m")
+        _, title = core.drawing_area(page.Template.Template, 420, 297)
+        self.assertAlmostEqual(title[2] - title[0], 180.0, places=3)
+        # a saved table (here ISO 2768-f) fills the rows instead
+        _titleblock.save_user_defaults({_titleblock.TOL_TABLE: tables.iso2768("f")})
+        try:
+            page2 = core.create_page(self.doc, "A3", "Landscape", style=blocks.METRIC)
+            t2 = dict(page2.Template.EditableTexts)
+            self.assertEqual((t2["tolsize_r1"], t2["tolsize_t1"]), ("0.5-6", "±0.05"))
+            self.assertIsNone(tables.tolerance_table(page2))
+        finally:
+            os.remove(_NO_DEFAULTS)
+        # to the plain ISO block: the full table comes back on the sheet
+        self.assertTrue(_titleblock.set_template_variant(page, style_="iso"))
+        self.assertIsNotNone(tables.tolerance_table(page))
+        # and back: the rows go in the block again
+        self.assertTrue(_titleblock.set_template_variant(page, style_=blocks.METRIC))
+        self.assertIsNone(tables.tolerance_table(page))
+        self.assertEqual(dict(page.Template.EditableTexts)["tolsize_t2"], "±0.2")
+
+    def test_class_from_the_standard_field(self):
+        from DrawingKitTools import blocks
+        page = core.create_page(self.doc, "A3", "Landscape", style=blocks.METRIC)
+        for text, cls in (("ISO 2768-mK", "ISO 2768-m"), ("ISO 2768-1 f", "ISO 2768-f"),
+                          ("ISO 2768-c", "ISO 2768-c")):
+            _titleblock.set_fields(page, {"general_tolerances": text})
+            self.assertEqual(_titleblock.default_tolerances(page)["preset"], cls)
+        _titleblock.set_fields(page, {"general_tolerances": "ASME Y14.5"})
+        self.assertIsNone(_titleblock.default_tolerances(page))

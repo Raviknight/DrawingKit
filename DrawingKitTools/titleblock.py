@@ -30,7 +30,7 @@ STYLE_PREF = "TitleBlockStyle"       # auto / ISO / ANSI
 # Fields worth saving as defaults: the same on every drawing
 SHARED = ["legal_owner_1", "company_address", "creator", "checked_by", "approval_person",
           "general_tolerances", "units", "tol_1", "tol_2", "tol_3", "tol_4", "tol_angle",
-          "finish", "surface_note", "edge_note"]
+          "finish", "surface_note", "edge_note", "general_profile"]
 TOLERANCE_FIELDS = ["units", "tol_1", "tol_2", "tol_3", "tol_4", "tol_angle", "finish"]
 
 LABELS = {
@@ -44,11 +44,12 @@ LABELS = {
     "units": "Dimensions in", "tol_1": "Tolerance X.X", "tol_2": "Tolerance X.XX",
     "tol_3": "Tolerance X.XXX", "tol_4": "Tolerance X.XXXX", "tol_angle": "Angles",
     "finish": "Finish", "surface_note": "Surface texture note", "edge_note": "Edges note",
+    "general_profile": "General profile tolerance",
 }
 ORDER = ["title", "title_2", "drawing_number", "part_material", "revision_index",
          "date_of_issue", "legal_owner_1", "company_address", "creator", "checked_by",
          "approval_person", "general_tolerances", "units", "tol_1", "tol_2", "tol_3",
-         "tol_4", "tol_angle", "finish", "surface_note", "edge_note",
+         "tol_4", "tol_angle", "finish", "general_profile", "surface_note", "edge_note",
          "scale", "sheet_number", "sheet_size"]
 
 
@@ -64,8 +65,10 @@ def builtin_defaults(asme=None):
 
 
 def style():
-    """'ansi' (ASME Y14.1 style block with a tolerance block) or 'iso', from
-    the 'TitleBlockStyle' preference; auto follows the drawing standard."""
+    """'ansi' (ASME Y14.1 style block with a tolerance block), 'iso' or
+    'custom:<design>', from the 'TitleBlockStyle' preference; auto follows
+    the drawing standard: ANSI for ASME, else DrawingKit's metric block
+    (general tolerances by size inside the block)."""
     try:
         pref = App.ParamGet(PREFS).GetString(STYLE_PREF, "auto") or "auto"
     except Exception:
@@ -76,7 +79,10 @@ def style():
         from . import templates
         if templates.custom_design(pref) is not None:
             return pref
-    return "ansi" if standards.is_asme() else "iso"
+    if standards.is_asme():
+        return "ansi"
+    from . import blocks
+    return blocks.METRIC
 
 
 def set_style_pref(value):
@@ -266,12 +272,22 @@ def apply_tolerance_table(page, values=None):
     data = vals.get(TOL_TABLE)
     if block_tolerance_rows(page):
         # the title block has its own rows: no table on the sheet
-        if data and block_tolerance_data(page) is None:
-            fill_block_tolerances(page, data)
+        if block_tolerance_data(page) is None:
+            fill_block_tolerances(page, data or default_tolerances(page))
         return None
     if data and tables.tolerance_table(page) is None:
         return tables.set_tolerance_table(page, data, units_label(vals))
     return None
+
+
+def default_tolerances(page):
+    """With no saved tolerance table: the ISO 2768 class the title block
+    names ('ISO 2768-m' → medium), or None."""
+    import re
+    from . import tables
+    m = re.search(r"2768\s*-?\s*1?\s*-?\s*([fmcv])[hkl]?\b", _texts(page).get("general_tolerances") or "",
+                  re.I)
+    return tables.iso2768(m.group(1).lower()) if m else None
 
 
 def apply_defaults(page, values=None, only_blank=True):
@@ -484,6 +500,8 @@ def set_template_variant(page, tol_row=None, style_=None, tol_mode=None):
                 t = tables.tolerance_table(page)
                 page.removeView(t)
                 page.Document.removeObject(t.Name)
+        elif block_tolerance_data(page) is None:
+            fill_block_tolerances(page, default_tolerances(page))
     elif tol_data and tables.tolerance_table(page) is None and not str(style_).startswith("custom:"):
         tables.set_tolerance_table(page, tol_data, units_label(texts))
     try:

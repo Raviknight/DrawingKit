@@ -436,8 +436,8 @@ class TitleBlockDesigner(QtWidgets.QDialog):
         c.clear()
         c.addItem("- pick a design -", None)
         for key, (d, _path, where) in sorted(blocks.designs().items()):
-            c.addItem("%s  (%s)" % (d["name"], "company" if where == "company" else "mine"),
-                      "design:" + key)
+            c.addItem("%s  (%s)" % (d["name"], {"company": "company", "builtin": "DrawingKit's"}
+                                     .get(where, "mine")), "design:" + key)
         for text, _fn in blocks.PRESETS:
             c.addItem("New: " + text, "preset:" + text)
         idx = c.findData("design:" + select) if select else 0
@@ -855,6 +855,10 @@ class TitleBlockDesigner(QtWidgets.QDialog):
         if not hit:
             self.problem.setText("'%s' isn't saved." % self.design["name"])
             return
+        if not hit[1]:
+            self.problem.setText("'%s' comes with DrawingKit and can't be deleted. Save a copy "
+                                 "under the same name to change it." % self.design["name"])
+            return
         ok = QtWidgets.QMessageBox.question(
             self, "Title block", "Delete the saved title block '%s' (%s)?\n%s"
             % (hit[0]["name"], hit[2], hit[1]))
@@ -874,7 +878,7 @@ class TitleBlockDesigner(QtWidgets.QDialog):
         key = blocks.slug(self.design["name"])
         hit = blocks.designs().get(key)
         try:
-            blocks.save(self.design, hit[2] if hit else "mine")
+            blocks.save(self.design, hit[2] if hit and hit[2] != "builtin" else "mine")
         except (OSError, ValueError) as e:
             QtWidgets.QMessageBox.warning(self, "Title block", str(e))
             return

@@ -2194,7 +2194,8 @@ class TitleBlockDialog(QtWidgets.QDialog):
         row.addSpacing(16)
         row.addWidget(QtWidgets.QLabel("New sheets:"))
         self.new_combo = QtWidgets.QComboBox()
-        for val, text in (("auto", "Auto (ANSI for ASME)"), ("ISO", "ISO"), ("ANSI", "ANSI")):
+        for val, text in (("auto", "Auto (ANSI for ASME, else Metric tolerances)"),
+                          ("ISO", "ISO"), ("ANSI", "ANSI")):
             self.new_combo.addItem(text, val)
         for k, name in own:
             self.new_combo.addItem(name, "custom:" + k)
