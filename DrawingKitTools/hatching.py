@@ -102,8 +102,11 @@ def cut_lengthwise(part, sec):
 
 
 def section_parts(sec):
+    # every part on its own, inside sub-assemblies too: a sub-assembly taken
+    # as one part (as the parts list counts it) was hatched as one, or its
+    # shafts and bolts made the whole of it look like one shaft cut lengthwise
     from . import drafting
-    return drafting._leaf_parts(list(sec.Source))
+    return drafting._leaf_parts(list(sec.Source), subassemblies=False)
 
 
 def complex_kept(sec, L=5000.0):

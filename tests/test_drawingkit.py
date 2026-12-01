@@ -5614,3 +5614,175 @@ class TestBreakView(unittest.TestCase):
             breakview.add_break(self.page, front, self.at(front, 100), self.at(front, 101))
         self.assertFalse(breakview.can_break(None))
         self.assertTrue(breakview.can_break(front))
+
+
+class TestForgeBatch5(DocTest):
+    """Forge's problems from the demo-SKU prints (1 December)."""
+
+    def _cut(self, base, *tools):
+        import Part
+        s = base
+        for t in tools:
+            s = s.cut(t)
+        o = self.doc.addObject("Part::Feature", "Part")
+        o.Shape = s.removeSplitter()
+        self.doc.recompute()
+        return o
+
+    def test_isometric_follows_the_page_scale_by_its_rule(self):
+        import Part
+        small = self.doc.addObject("Part::Feature", "Small")
+        small.Shape = Part.makeBox(12, 8, 5)
+        self.doc.recompute()
+        page = core.create_page(self.doc, "A3", "Landscape")
+        core.add_standard_views(page, [small], isometric=True)
+        self.doc.recompute()
+        iso = [v for v in page.Views if core.is_iso_view(v)]
+        self.assertEqual(len(iso), 1)
+        core.set_page_scale(page, 4.0, "4:1")
+        self.assertAlmostEqual(core.view_scale(iso[0]), 2.0)        # iso_scale(4:1)
+        self.assertIn("2 : 1", iso[0].Caption)
+        core.set_page_scale(page, 2.0, "2:1")
+        self.assertAlmostEqual(core.view_scale(iso[0]), 1.0)
+        self.assertIn("1 : 1", iso[0].Caption)
+
+    def _dim(self, page, view, kind, pick):
+        from DrawingKitTools import dimrefs
+        vs = list(dimrefs._all(view, "Vertex"))
+        a, b = pick(vs)
+        d = self.doc.addObject("TechDraw::DrawViewDimension", "Dim")
+        d.Type = kind
+        page.addView(d)
+        d.References2D = [(view, "Vertex%d" % a[0]), (view, "Vertex%d" % b[0])]
+        self.doc.recompute()
+        return d
+
+    def test_limits_from_a_given_size_are_kept(self):
+        from DrawingKitTools import dims
+        page = core.create_page(self.doc, "A3", "Landscape")
+        g = core.add_standard_views(page, [self.box])
+        self.doc.recompute()
+        d = self._dim(page, g.Anchor, "DistanceX",
+                      lambda vs: (min(vs, key=lambda t: t[1].Point.x), max(vs, key=lambda t: t[1].Point.x)))
+        dims.set_dimension(d, tol="limits", nominal=12.5, upper=0.001, lower=-0.0008, decimals=4)
+        self.assertEqual(d.FormatSpecOverTolerance, "12.5010")
+        dims.refresh_limits(page)
+        self.assertEqual(d.FormatSpecOverTolerance, "12.5010")
+        self.assertEqual(d.FormatSpecUnderTolerance, "12.5008")
+        # edited again without a size: still the given one
+        dims.set_dimension(d, tol="limits", upper=0.002, lower=0.0, decimals=4)
+        self.assertEqual(d.FormatSpecOverTolerance, "12.5020")
+        # no longer limits: back to what it measures
+        dims.set_dimension(d, tol="none")
+        self.assertIsNone(dims.stored_nominal(d))
+
+    def test_level_text_fits_a_vertical_dimension_by_its_height(self):
+        import Part
+        from DrawingKitTools import dims, standards
+        part = self.doc.addObject("Part::Feature", "Tall")
+        part.Shape = Part.makeBox(100, 30, 43.6)
+        self.doc.recompute()
+        page = core.create_page(self.doc, "A3", "Landscape")
+        g = core.add_standard_views(page, [part])
+        self.doc.recompute()
+        d = self._dim(page, g.Anchor, "DistanceY",
+                      lambda vs: (min(vs, key=lambda t: (t[1].Point.y, t[1].Point.x)),
+                                  max(vs, key=lambda t: (t[1].Point.y, -t[1].Point.x))))
+        real = standards.text_style
+        try:
+            standards.text_style = lambda dim: "ASME Referencing"
+            x, y = float(d.X), float(d.Y)
+            dims.set_dimension(d, before="⌀", after=" (2X)", decimals=1, tol="deviation",
+                               upper=0.1, lower=0.0)
+            self.assertFalse(standards.keep_text_clear(d))      # level text: its height fits
+            self.assertEqual((float(d.X), float(d.Y)), (x, y))
+            standards.text_style = lambda dim: "ISO Oriented"
+            # turned along a short line, the same text has to go outside
+            d.FormatSpec = "⌀%.1f (2X) WITH A LONG NOTE"
+            self.assertTrue(standards.keep_text_clear(d))
+        finally:
+            standards.text_style = real
+
+    def test_opposite_tapped_holes_are_two(self):
+        import Part
+        from DrawingKitTools import holes
+        o = self._cut(Part.makeBox(40, 40, 30),
+                      Part.makeCylinder(7, 40, App.Vector(0, 20, 15), App.Vector(1, 0, 0)),
+                      Part.makeCylinder(1.25, 30, App.Vector(20, 20, 0), App.Vector(0, 0, 1)))
+        hs = [h for h in holes.find_holes(o.Shape) if abs(h.radius - 1.25) < 1e-6]
+        self.assertEqual(len(hs), 2)
+        self.assertTrue(all(h.through for h in hs))
+        self.assertEqual(len(holes.group_holes(hs)), 1)
+
+    def test_port_into_a_gallery_is_not_thru(self):
+        import Part
+        from DrawingKitTools import holes
+        o = self._cut(Part.makeBox(100, 20, 10),
+                      Part.makeCylinder(0.75, 90, App.Vector(10, 10, 3), App.Vector(1, 0, 0)),
+                      Part.makeCylinder(0.5, 7, App.Vector(50, 10, 3), App.Vector(0, 0, 1)))
+        port = [h for h in holes.find_holes(o.Shape) if abs(h.radius - 0.5) < 1e-6][0]
+        self.assertFalse(port.through)
+        self.assertAlmostEqual(port.shown_depth, 7.0, places=3)       # to the gallery's axis
+        self.assertIn("↧ 7", holes.callout_text([port]))
+
+    def test_stepped_bore_depths_from_the_face(self):
+        import Part
+        from DrawingKitTools import holes
+        ax = App.Vector(1, 0, 0)
+        o = self._cut(Part.makeBox(40, 40, 40, App.Vector(0, -20, -20)),
+                      Part.makeCylinder(10, 5, App.Vector(0, 0, 0), ax),
+                      Part.makeCylinder(8, 10, App.Vector(5, 0, 0), ax),
+                      Part.makeCylinder(5, 15, App.Vector(15, 0, 0), ax),
+                      Part.makeCylinder(8, 10, App.Vector(30, 0, 0), ax))
+        hs = {(round(h.radius, 3), round(h.centre.dot(ax) + h.t0, 3)): h
+              for h in holes.find_holes(o.Shape)}
+        self.assertTrue(hs[(5.0, 15.0)].through)
+        self.assertAlmostEqual(hs[(10.0, 0.0)].shown_depth, 5.0)
+        self.assertAlmostEqual(hs[(8.0, 5.0)].shown_depth, 15.0)     # from the left face
+        self.assertAlmostEqual(hs[(8.0, 30.0)].shown_depth, 10.0)    # from the right face
+
+    def test_gear_cut_on_a_chamfered_shaft(self):
+        from PartDesign import InvoluteGearFeature
+        from DrawingKitTools import gears
+        body = self.doc.addObject("PartDesign::Body", "GearBody")
+        g = InvoluteGearFeature.makeInvoluteGear("GearProfile")
+        body.addObject(g)
+        g.NumberOfTeeth = 30
+        g.Modules = 1.0
+        self.doc.recompute()
+        pad = body.newObject("PartDesign::Pad", "Pad")
+        pad.Profile = g
+        pad.Length = 8
+        self.doc.recompute()
+        import Part
+        shaft = Part.makeCylinder(6, 48, App.Vector(0, 0, -20), App.Vector(0, 0, 1))
+        shaft = shaft.makeChamfer(1.0, [e for e in shaft.Edges if "Circle" in e.Curve.TypeId])
+        whole = body.Shape.fuse(shaft).removeSplitter()
+        info = gears.gear_info(whole)
+        self.assertIsNotNone(info)
+        self.assertAlmostEqual(info["tip_r"], 16.0, places=2)
+        self.assertAlmostEqual(info["pitch_r"], 15.0, places=1)
+
+    def test_parts_inside_a_sub_assembly_are_hatched_each(self):
+        import Part
+        from DrawingKitTools import hatching
+        sub = self.doc.addObject("App::Part", "Sub")
+        sub.addProperty("App::PropertyString", "PartNumber")
+        sub.PartNumber = "SUB-1"
+        a = self.doc.addObject("Part::Feature", "Inner")
+        a.Shape = Part.makeBox(10, 10, 10)
+        b = self.doc.addObject("Part::Feature", "Outer")
+        b.Shape = Part.makeBox(10, 10, 10, App.Vector(10, 0, 0))
+        sub.addObject(a)
+        sub.addObject(b)
+        top = self.doc.addObject("App::Part", "Top")
+        top.addObject(sub)
+        c = self.doc.addObject("Part::Feature", "Base")
+        c.Shape = Part.makeBox(20, 10, 5, App.Vector(0, 0, -5))
+        top.addObject(c)
+        self.doc.recompute()
+
+        class Sec:
+            Source = [top]
+        self.assertEqual(sorted(p.Name for p in hatching.section_parts(Sec)),
+                         ["Base", "Inner", "Outer"])

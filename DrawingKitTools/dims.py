@@ -106,8 +106,12 @@ def set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, l
         setattr(dim, FORMAT_PROP, "")     # written again below from the new spec
     nz = drop_leading_zero if no_leading_zero() else (lambda s: s)
     if tol == "limits" and not basic:
-        if nominal is None:
-            nominal = shown_value(dim)
+        if nominal is not None:
+            _set_nominal(dim, float(nominal))   # kept: refresh_limits must not measure
+        else:
+            nominal = stored_nominal(dim)
+            if nominal is None:
+                nominal = shown_value(dim)
         dp = int(decimals)
         hi, lo = _limits(dim, nominal, upper, lower, dp, after.rstrip())
         prefix = before.strip()
@@ -126,6 +130,7 @@ def set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, l
         dim.FormatSpecOverTolerance = nz(hi)
         dim.FormatSpecUnderTolerance = nz(lo)
         return dim
+    _set_nominal(dim, None)
     num = "%%.%df" % int(decimals)
     if reference:
         num = "(" + num + ")"
@@ -168,6 +173,33 @@ def set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, l
     except Exception:
         pass
     return dim
+
+
+NOMINAL_PROP = "DrawingKitNominal"   # a limit dimension's size given by hand
+
+
+def stored_nominal(dim):
+    """The size a limit dimension was given by hand (set_dimension's
+    ``nominal``), or None when its limits follow what it measures."""
+    if NOMINAL_PROP not in dim.PropertiesList:
+        return None
+    text = getattr(dim, NOMINAL_PROP, "") or ""
+    try:
+        return float(text) if text.strip() else None
+    except ValueError:
+        return None
+
+
+def _set_nominal(dim, value):
+    if value is None:
+        if NOMINAL_PROP in dim.PropertiesList:
+            setattr(dim, NOMINAL_PROP, "")
+        return
+    if NOMINAL_PROP not in dim.PropertiesList:
+        dim.addProperty("App::PropertyString", NOMINAL_PROP, "DrawingKit",
+                        "Size the limits are written from, given by hand (empty: "
+                        "the measured size)")
+    setattr(dim, NOMINAL_PROP, repr(float(value)))
 
 
 FORMAT_PROP = "DrawingKitFormat"     # the format spec behind a value written out
@@ -310,8 +342,9 @@ def refresh_limits(page):
             if not d.isDerivedFrom("TechDraw::DrawViewDimension") or not is_limits(d):
                 continue
             s = read_dimension(d)
-            hi, lo = _limits(d, shown_value(d), s["upper"], s["lower"], s["decimals"],
-                             s["after"])
+            nominal = stored_nominal(d)
+            hi, lo = _limits(d, shown_value(d) if nominal is None else nominal,
+                             s["upper"], s["lower"], s["decimals"], s["after"])
             if no_leading_zero():
                 hi, lo = drop_leading_zero(hi), drop_leading_zero(lo)
         except Exception:

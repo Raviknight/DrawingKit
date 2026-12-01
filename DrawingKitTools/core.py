@@ -1791,7 +1791,14 @@ def _apply_plan(page, group, extras, scale, positions):
     page.Scale = scale
     set_title_block_scale(page, scale)
     for view in [group] + list(extras):
-        if view is not group and view.ScaleType == "Custom":
+        if view is not group and is_iso_view(view):
+            # an isometric made by iso_own_scale follows the page by the
+            # same rule, not by its old ratio (2:1 at 5:1 is not 1.6 at 4:1)
+            new = iso_scale(scale) if scale > 1.0 + 1e-9 else scale
+            view.ScaleType = "Custom"
+            view.Scale = new
+            _iso_caption(view, new, scale)
+        elif view is not group and view.ScaleType == "Custom":
             # a section or separate view given its own scale keeps its zoom
             # over the page, as a detail does
             set_section_scale(view, float(view.Scale) / old * scale)
@@ -2090,13 +2097,37 @@ def iso_own_scale(page, group):
     objs = list(group.Source)
     group.removeProjection(item.Type)
     view = insert_view(page, objs, d, x, at, scale=new, name="Isometric")
-    st = scale_text(new)
-    st = st.replace(":", " : ") if " : " not in st else st
     try:
-        view.Caption = ("SCALE %s" if standards.current() == "ASME" else "(%s)") % st
+        view.addProperty("App::PropertyBool", ISO_TAG, "DrawingKit",
+                         "Isometric drawn at iso_scale of the page scale")
+        setattr(view, ISO_TAG, True)
     except Exception:
         pass
+    _iso_caption(view, new, s)
     return view
+
+
+ISO_TAG = "DrawingKitIsoScale"
+
+
+def _iso_caption(view, scale, page_scale):
+    """'SCALE 2 : 1' / '(2 : 1)' under an isometric drawn at a scale other
+    than the page's; no caption when it is the page's."""
+    from . import standards
+    if abs(scale - page_scale) < 1e-9:
+        text = ""
+    else:
+        st = scale_text(scale)
+        st = st.replace(":", " : ") if " : " not in st else st
+        text = ("SCALE %s" if standards.current() == "ASME" else "(%s)") % st
+    try:
+        view.Caption = text
+    except Exception:
+        pass
+
+
+def is_iso_view(view):
+    return bool(getattr(view, ISO_TAG, False))
 
 
 # Insert view: one view of a chosen orientation, as Onshape's Insert view.
@@ -2546,7 +2577,11 @@ def shape_centre(shape, direction=None):
         return App.Vector(_CENTRES[key])
     try:
         import TechDraw
-        c = App.Vector(TechDraw.findCentroid(shape, direction))
+        # on a copy: the part's own shape carries its display mesh once
+        # shown in 3D, and findCentroid then measures the mesh (0.09 mm off
+        # on a crowned pulley), where TechDraw draws from the exact shape.
+        # A section can't measure that drift from its drawing (view_offset).
+        c = App.Vector(TechDraw.findCentroid(shape.copy(), direction))
     except Exception:
         try:
             c = App.Vector(shape.optimalBoundingBox(False, False).Center)

@@ -185,22 +185,65 @@ def text_outside(dim):
 ARROW_ROOM = 3.5     # paper mm an arrowhead and a little gap take on each side
 
 
-def _estimated_text(dim, gap, s):
-    """What a straight dimension will print, worked out from its ends (it
-    may not have been recomputed yet): value, then any tolerance."""
+def _estimated_parts(dim, gap, s):
+    """(value text, stacked tolerance text or '') a straight dimension will
+    print, worked out from its ends (it may not have been recomputed yet).
+    A ± tolerance is part of the value's line; a +/- pair or limits are
+    stacked, in smaller text."""
     from . import dims, textlayer
     spec = dims.value_spec(dim) or "%.2w"
     value = gap / s
     if textlayer.values_unit() == "in":
         value /= 25.4
     text = textlayer._fmt(spec, value) if "%" in spec else spec
+    stacked = ""
     if dim.ArbitraryTolerances and not dim.TheoreticalExact:
         over, under = dim.FormatSpecOverTolerance or "", dim.FormatSpecUnderTolerance or ""
         if dim.EqualTolerance:
             text += " ±" + over.lstrip("+±")
         else:
-            text += " " + max(over, under, key=len)    # the stacked pair is one wide
-    return text
+            stacked = max(over, under, key=len)    # the stacked pair is one wide
+    return text, stacked
+
+
+def _estimated_text(dim, gap, s):
+    text, stacked = _estimated_parts(dim, gap, s)
+    return text + (" " + stacked if stacked else "")
+
+
+def tolerance_size():
+    """TechDraw's stacked tolerance text size over the dimension's
+    (Preferences > TechDraw > Dimensions: tolerance text scale)."""
+    import FreeCAD as App
+    try:
+        v = App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/Dimensions") \
+            .GetFloat("TolSizeAdjust", 0.5)
+        return v if v > 0 else 0.5
+    except Exception:
+        return 0.5
+
+
+_STYLES = ["ISO Oriented", "ISO Referencing", "ASME Inlined", "ASME Referencing"]
+
+
+def text_style(dim):
+    """The dimension's TechDraw style name: its own when shown, else what
+    a new one gets (the chosen standard's, or TechDraw's preference)."""
+    vo = getattr(dim, "ViewObject", None)
+    try:
+        if vo is not None and "StandardAndStyle" in vo.PropertiesList:
+            return str(vo.StandardAndStyle)
+    except Exception:
+        pass
+    if explicit():
+        return dimension_style()
+    import FreeCAD as App
+    try:
+        i = App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/Dimensions") \
+            .GetInt("StandardAndStyle", 0)
+        return _STYLES[i] if 0 <= i < len(_STYLES) else _STYLES[0]
+    except Exception:
+        return _STYLES[0]
 
 
 def keep_text_clear(dim):
@@ -227,14 +270,27 @@ def keep_text_clear(dim):
         return False                       # outside already
     try:
         fs = clearance._dim_font(dim)
-        width = fonts.dimension_text_width(_estimated_text(dim, gap, s), fs,
-                                           fonts.dimension_font(dim))
+        font = fonts.dimension_font(dim)
+        text, stacked = _estimated_parts(dim, gap, s)
+        adj = tolerance_size()
+        width = fonts.dimension_text_width(text, fs, font)
+        if stacked:
+            width += fonts.dimension_text_width(" " + stacked, fs * adj, font)
     except Exception:
         return False
-    if width + 2 * ARROW_ROOM <= gap:
+    style = text_style(dim)
+    # ISO Oriented turns the text along the line; the other styles keep it
+    # level, so along an up-and-down line it takes only its height
+    along = "Oriented" in style or abs(ux) >= abs(uy)
+    height = fs * max(1.5, 2.4 * adj) if stacked else fs * 1.5
+    size = width if along else height
+    if "Oriented" in style:
+        need = size + 1.0                  # above the line: the arrows don't meet it
+    else:
+        need = size + 2 * ARROW_ROOM       # on the line, between the arrows
+    if need <= gap:
         return False                       # it fits
-    along = abs(ux) >= abs(uy)             # text runs along a horizontal line
-    half = (width / 2.0 if along else fs * 0.7) + ARROW_ROOM
+    half = (width / 2.0 if along else height / 2.0) + ARROW_ROOM
     new_t = lo - half if t - lo <= hi - t else hi + half
     dim.X = float(dim.X) + ux * (new_t - t)
     dim.Y = float(dim.Y) + uy * (new_t - t)

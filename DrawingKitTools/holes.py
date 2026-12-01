@@ -28,6 +28,7 @@ SPOTFACE = "SF"
 SPOTFACE_RATIO = 0.2       # a counterbore shallower than this x its diameter is a spotface
 CBORE_MAX = 3.0            # a coaxial bore wider than this x the hole is a recess of its own
                            # (counterbores and spotfaces run to about 2.5 x the hole)
+GALLERY_MAX = 2.0          # a blind passage up to this x a hole drilled into it is a gallery
 
 
 class Hole:
@@ -41,10 +42,18 @@ class Hole:
         self.spotface = False
         self.csink = None         # (diameter at the surface, included angle)
         self.thread = None        # (designation e.g. 'M6x1-6H', thread depth or None)
+        self.ends_open = None     # (t0 end, t1 end) open to air (or a wider bore)
+        self.lead = 0.0           # a step of a stepped bore: from the face it is reached from
+        self.gallery = None       # the internal passage it is drilled into
+
+    @property
+    def shown_depth(self):
+        """The depth a callout gives: from the face the hole is reached from."""
+        return self.depth + self.lead
 
     def key(self):
         """What makes two holes 'the same' for counting (3X ...)."""
-        return (round(self.radius * 2, 3), True if self.through else round(self.depth, 3),
+        return (round(self.radius * 2, 3), True if self.through else round(self.shown_depth, 3),
                 tuple(round(x, 3) for x in self.cbore) if self.cbore else None, self.spotface,
                 tuple(round(x, 2) for x in self.csink) if self.csink else None,
                 self.thread)
@@ -98,15 +107,10 @@ def find_holes(shape, objs=None):
                round(axis.x, 4), round(axis.y, 4), round(axis.z, 4), round(surf.Radius, 4))
         lo, hi = min(ts), max(ts)
         u0, u1 = face.ParameterRange[:2]
-        if key in groups:
-            g = groups[key]
-            g[3], g[4] = min(g[3], lo), max(g[4], hi)
-            g[5] += u1 - u0
-        else:
-            groups[key] = [c, axis, surf.Radius, lo, hi, u1 - u0]
+        groups.setdefault(key, [c, axis, surf.Radius, []])[3].append([lo, hi, u1 - u0])
     cones = _countersinks(shape)
     holes, partials = [], []
-    for c, axis, r, lo, hi, turn in groups.values():
+    for c, axis, r, lo, hi, turn in _pieces(groups):
         if turn < math.pi + 0.05:
             # part of a cylinder: the round end of a slot, or a spotface cut
             # through by a flat narrower than it; only ever a counterbore
@@ -133,13 +137,155 @@ def find_holes(shape, objs=None):
                 not shape.isInside(c + w + axis * (t + sgn * far), 1e-6, True)
         open0 = is_open(lo, -1)
         open1 = is_open(hi, 1)
-        holes.append(Hole(c, axis, r, lo, hi, open0 and open1))
+        h = Hole(c, axis, r, lo, hi, open0 and open1)
+        h.ends_open = (open0, open1)
+        holes.append(h)
+    _into_galleries(holes)
     if objs:
         try:
             attach_threads(holes, objs)
         except Exception as e:      # thread names are a bonus; never lose the holes
             App.Console.PrintWarning("DrawingKit threads: %s\n" % e)
-    return _merge_coaxial(holes, cones, partials)
+    holes = _merge_coaxial(holes, cones, partials)
+    _chain_depths(holes)
+    return holes
+
+
+def _pieces(groups):
+    """(centre, axis, radius, t0, t1, turn) for each stretch of each
+    cylinder: faces of one cylinder whose stretches along the axis meet
+    (the halves of a split face) are one hole, apart they are two (tapped
+    holes from opposite sides into a bore, on one axis)."""
+    for c, axis, r, spans in groups.values():
+        spans.sort()
+        cur = None
+        for lo, hi, turn in spans:
+            if cur is not None and lo <= cur[1] + 1e-6:
+                cur[1] = max(cur[1], hi)
+                cur[2] += turn
+                continue
+            if cur is not None:
+                yield (c, axis, r, cur[0], cur[1], cur[2])
+            cur = [lo, hi, turn]
+        if cur is not None:
+            yield (c, axis, r, cur[0], cur[1], cur[2])
+
+
+def _inside_hole(h, p, tol=1e-6):
+    v = p - h.centre
+    t = v.dot(h.axis)
+    return h.t0 - tol <= t <= h.t1 + tol and (v - h.axis * t).Length < h.radius + tol
+
+
+def _into_galleries(holes):
+    """A hole that opens at one end into a drilled passage closed at both
+    ends (a gallery inside the part) is not THRU: it is drilled to the
+    gallery, and its depth runs to the gallery's axis."""
+    for h in holes:
+        if not h.through:
+            continue
+        for i, t in enumerate((h.t0, h.t1)):
+            sgn = -1 if i == 0 else 1
+            p = h.centre + h.axis * (t + sgn * max(0.01, h.radius * 0.05))
+            g = next((g for g in holes if g is not h and abs(abs(g.axis.dot(h.axis)) - 1.0) > 1e-6
+                      and _inside_hole(g, p) and _closed_passage(g, holes, h)), None)
+            if g is None:
+                continue
+            # where the gallery's axis crosses this hole's axis
+            w = h.centre - g.centre
+            b = h.axis.dot(g.axis)
+            den = 1.0 - b * b
+            s = (b * w.dot(g.axis) - w.dot(h.axis)) / den if den > 1e-9 else t
+            h.through = False
+            if i == 0:
+                h.t0 = min(h.t0, s)
+            else:
+                h.t1 = max(h.t1, s)
+            h.gallery = g
+            break
+
+
+def _closed_passage(g, holes, h=None):
+    """True if ``g`` is a piece of a drilled passage inside the part (pieces
+    of one bore cut apart by holes crossing it count as one): closed at
+    both ends, or, no more than GALLERY_MAX times as wide as the hole ``h``
+    drilled into it, closed at one end (a gallery drilled from an end; a
+    hole into a wide bore open at an end is THRU one wall)."""
+    if getattr(g, "ends_open", None) is None:
+        return False
+    narrow = h is not None and g.radius <= GALLERY_MAX * h.radius
+    same = [o for o in holes if getattr(o, "ends_open", None) is not None
+            and abs(o.radius - g.radius) < 1e-4 and _same_line(g.centre, g.axis, o.centre, o.axis)]
+    rows = []
+    for o in same:
+        off = (o.centre - g.centre).dot(g.axis)
+        rows.append((o.t0 + off, o.ends_open[0]))
+        rows.append((o.t1 + off, o.ends_open[1]))
+    lo, hi = min(rows), max(rows)
+    closed = (not lo[1]) + (not hi[1])
+    return closed == 2 or (narrow and closed == 1)
+
+
+def _chain_depths(holes):
+    """Stepped bores (coaxial bores end to end) are machined from an end
+    face: each step's depth is written from the face it is reached from
+    (through steps no narrower than it), not its own length."""
+    done = set()
+    for h in holes:
+        if id(h) in done:
+            continue
+        chain = [o for o in holes if _same_line(h.centre, h.axis, o.centre, o.axis)]
+        if len(chain) < 2:
+            continue
+        # everything along h's axis as (t0, t1, hole)
+        rows = []
+        for o in chain:
+            off = (o.centre - h.centre).dot(h.axis)
+            a, b = sorted((o.t0 + off, o.t1 + off)) if o.axis.dot(h.axis) > 0 else \
+                sorted((-o.t1 + off, -o.t0 + off))
+            rows.append([a, b, o])
+        rows.sort(key=lambda r: r[0])
+        # split into runs that meet end to end
+        runs, cur = [], [rows[0]]
+        for r in rows[1:]:
+            if abs(r[0] - cur[-1][1]) < 1e-3:
+                cur.append(r)
+            else:
+                runs.append(cur)
+                cur = [r]
+        runs.append(cur)
+        for run in runs:
+            for r in run:
+                done.add(id(r[2]))
+            if len(run) < 2:
+                continue
+            first, last = run[0][2], run[-1][2]
+            open_lo = _end_open(first, run[0][0], h)
+            open_hi = _end_open(last, run[-1][1], h)
+            for k, (a, b, o) in enumerate(run):
+                if o.through:
+                    continue
+                best = None
+                if open_lo and all(x[2].radius >= o.radius - TOL for x in run[:k]):
+                    best = (b - run[0][0], a - run[0][0])
+                if open_hi and all(x[2].radius >= o.radius - TOL for x in run[k + 1:]):
+                    d = (run[-1][1] - a, run[-1][1] - b)
+                    if best is None or d[0] < best[0]:
+                        best = d
+                if best is not None and best[1] > 1e-6:
+                    o.lead = best[1]      # from the face to where this step starts
+
+
+def _end_open(o, t_along_h, h):
+    """True if the run's end at t (along h's axis) opens to the outside."""
+    ends = getattr(o, "ends_open", None)
+    if ends is None:
+        return False
+    off = (o.centre - h.centre).dot(h.axis)
+    same = o.axis.dot(h.axis) > 0
+    t0 = (o.t0 + off) if same else (-o.t1 + off)
+    return bool(ends[0] if abs(t_along_h - t0) < 1e-3 else ends[1]) if same else \
+        bool(ends[1] if abs(t_along_h - t0) < 1e-3 else ends[0])
 
 
 def _drill_point(cones, c, axis, r, t, sgn):
@@ -497,14 +643,15 @@ def callout_text(group, decimals=2):
             spec = "%s%s THRU" % (count, name)
         else:
             spec = "%s%s %s %s %s%s %s %s" % (
-                count, name, DEPTH_SYMBOL, _len(tdepth if tdepth is not None else h.depth, decimals),
-                diameter_sign(), value_spec(decimals), DEPTH_SYMBOL, _len(h.depth, decimals))
+                count, name, DEPTH_SYMBOL,
+                _len((tdepth + h.lead) if tdepth is not None else h.shown_depth, decimals),
+                diameter_sign(), value_spec(decimals), DEPTH_SYMBOL, _len(h.shown_depth, decimals))
     else:
         spec = "%s%s%s" % (count, diameter_sign(), value_spec(decimals))
         if h.through:
             spec += " THRU"
         else:
-            spec += " %s %s" % (DEPTH_SYMBOL, _len(h.depth, decimals))
+            spec += " %s %s" % (DEPTH_SYMBOL, _len(h.shown_depth, decimals))
     if h.cbore:
         dia, depth = h.cbore
         spec += " %s %s%s %s %s" % (SPOTFACE if h.spotface else COUNTERBORE, diameter_sign(),

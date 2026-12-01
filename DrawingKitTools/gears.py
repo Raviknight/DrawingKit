@@ -64,10 +64,15 @@ def gear_info(obj):
 
     def along(f):
         # cylinders about a line parallel to the axis: bore, tooth tips and
-        # roots, a keyway's corners - not the flanks
+        # roots, a keyway's corners - not the flanks; and cones, spheres and
+        # tori turned about it: the chamfers and fillets of a shaft the
+        # teeth were cut on
         s = f.Surface
-        if s.TypeId != "Part::GeomCylinder":
+        if s.TypeId not in ("Part::GeomCylinder", "Part::GeomCone", "Part::GeomSphere",
+                            "Part::GeomToroid"):
             return False
+        if s.TypeId == "Part::GeomSphere":
+            return True
         a = App.Vector(s.Axis)
         a.normalize()
         return abs(abs(a.dot(axis)) - 1.0) < 1e-6
@@ -89,10 +94,23 @@ def gear_info(obj):
         v = App.Vector(p) - centre
         return (v - axis * v.dot(axis)).Length
     rs = [radial(p) for p in pts]
-    tip_r = max(radial(v.Point) for v in shape.Vertexes)
     root_r = min(rs)
     ts = [(App.Vector(p) - centre).dot(axis) for p in pts]
     t0, t1 = min(ts), max(ts)
+    # the tips along the teeth only: a collar on the shaft may be bigger
+    tip_r = max([radial(v.Point) for v in shape.Vertexes
+                 if t0 - 1e-6 <= (App.Vector(v.Point) - centre).dot(axis) <= t1 + 1e-6] or [0.0])
+    # the root arcs between the teeth (round about the axis) can lie below
+    # the flanks' lowest points
+    depth = tip_r - root_r
+    for f in shape.Faces:
+        s = f.Surface
+        if s.TypeId != "Part::GeomCylinder" or not along(f):
+            continue
+        if radial(s.Center) > 1e-3 or not (root_r - depth < s.Radius < root_r):
+            continue
+        if any(t0 - 1e-6 <= (App.Vector(v.Point) - centre).dot(axis) <= t1 + 1e-6 for v in f.Vertexes):
+            root_r = s.Radius
     if tip_r - root_r < 1e-3 or t1 - t0 < 1e-3 or root_r < 0.5 * tip_r:
         return None             # teeth are a thin ring round the axis
     # and they go all the way round: as many flank points on each side
