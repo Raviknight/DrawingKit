@@ -199,6 +199,20 @@ def after_new_views(page, views, tries=40, every_ms=250):
     once TechDraw has drawn them (marks go only on holes drawn as seen)."""
     from . import props
     views = [v for v in views if v is not None]
+    if App.ParamGet(props.PREFS).GetBool("SimplifiedGears", True):
+        # gears drawn the usual way (ISO 2203); the button puts teeth back
+        from . import gears
+        done = set()
+        for v in views:
+            try:
+                key = gears._view_owner(v).Name
+                if key in done or gears.is_simplified(v):
+                    continue
+                done.add(key)
+                if any(gears.gear_info(o) for o in gears._view_owner(v).Source):
+                    gears.simplify(v, True)
+            except Exception as e:
+                App.Console.PrintWarning("DrawingKit gear: %s\n" % e)
     try:
         marks = props.new_views(views)
     except Exception as e:
@@ -3880,6 +3894,52 @@ class LineWeights:
             % (a, b, n))
 
 
+class SimplifiedGear:
+    def GetResources(self):
+        return {"Pixmap": icon("DrawingKit_Gear.svg"),
+                "MenuText": "Simplified gear on/off",
+                "ToolTip": "Draw gears the usual way (ISO 2203): the outline at the tip "
+                           "diameter and the pitch line or circle as a chain line, the teeth "
+                           "left to the gear data. Select views of a gear (or none for every "
+                           "gear on the sheet); click again for the full teeth."}
+
+    def IsActive(self):
+        return App.ActiveDocument is not None and bool(pages(App.ActiveDocument))
+
+    def Activated(self):
+        from . import gears
+        views = [o for o in Gui.Selection.getSelection() if o.isDerivedFrom("TechDraw::DrawViewPart")]
+        page = parent_page(views[0]) if views else target_page()
+        if page is None:
+            warn("Select views of a gear, or the page.")
+            return
+        doc = page.Document
+        if views:
+            on = not gears.is_simplified(views[0])
+
+            def work():
+                done = []
+                for v in views:
+                    if gears.is_simplified(v) != on:
+                        done += gears.simplify(v, on)
+                return done
+        else:
+            on = not any(gears.is_simplified(v) for v in core.part_views(page))
+
+            def work():
+                return gears.simplify_page(page, on)
+        try:
+            done = run_in_transaction(doc, "DrawingKit simplified gear", work)
+        except ValueError as e:
+            warn(str(e))
+            return
+        doc.recompute()
+        if not done:
+            warn("No gear found in %s." % ("the selected views" if views else page.Label))
+            return
+        say("%d view(s): gear drawn %s" % (len(done), "simplified (pitch line)" if on else "with its teeth"))
+
+
 class PropertiesDialog(QtWidgets.QDialog):
     """Drawing properties in tabs (as Onshape's panel): standard and units,
     dimensions, text, views and lines; load from or save to a file."""
@@ -3973,6 +4033,9 @@ class PropertiesDialog(QtWidgets.QDialog):
         self.marks_new.setChecked(bool(s["marks_new"]))
         f.addRow("", self.hidden_new)
         f.addRow("", self.marks_new)
+        self.gears = QtWidgets.QCheckBox("Gears simplified on new views (outline and pitch line)")
+        self.gears.setChecked(bool(s.get("gears_simplified", True)))
+        f.addRow("", self.gears)
 
         btns = QtWidgets.QHBoxLayout()
         load = QtWidgets.QPushButton("Load from file...")
@@ -4007,7 +4070,8 @@ class PropertiesDialog(QtWidgets.QDialog):
                 "text_size": tsize, "font": tfont,
                 "caption_size": csize, "caption_font": cfont,
                 "thick": self.thick.value(), "thin": self.thin.value(),
-                "hidden_new": self.hidden_new.isChecked(), "marks_new": self.marks_new.isChecked()}
+                "hidden_new": self.hidden_new.isChecked(), "marks_new": self.marks_new.isChecked(),
+                "gears_simplified": self.gears.isChecked()}
 
     def fill(self, s):
         if "standard" in s:
@@ -4035,6 +4099,8 @@ class PropertiesDialog(QtWidgets.QDialog):
             self.hidden_new.setChecked(bool(s["hidden_new"]))
         if "marks_new" in s:
             self.marks_new.setChecked(bool(s["marks_new"]))
+        if "gears_simplified" in s:
+            self.gears.setChecked(bool(s["gears_simplified"]))
 
     def load(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Drawing properties file", "",
@@ -4096,6 +4162,7 @@ class DrawingProperties:
 
 COMMANDS = [
     ("DrawingKit_Properties", DrawingProperties()),
+    ("DrawingKit_SimplifiedGear", SimplifiedGear()),
     ("DrawingKit_NewSheet", NewSheet()),
     ("DrawingKit_LineWeights", LineWeights()),
     ("DrawingKit_Table", Table()),
@@ -4194,6 +4261,7 @@ COMMAND_GROUPS = [
                           "DrawingKit_DetailView",
                           "DrawingKit_AuxView", "DrawingKit_FitToPage", "DrawingKit_ScaleUp",
                           "DrawingKit_ScaleDown", "DrawingKit_SetScale", "DrawingKit_HiddenLines",
+                          "DrawingKit_SimplifiedGear",
                           "DrawingKit_Phantom", "DrawingKit_Shaded",
                           "DrawingKit_SpeedToggle"]),
     ("DrawingKit dimensions", ["DrawingKit_Dimension", "DrawingKit_Ordinate", "DrawingKit_EditDimension",

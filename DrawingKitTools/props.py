@@ -26,7 +26,7 @@ ARROW_STYLES = ["Filled arrow", "Open arrow", "Tick", "Dot", "Open circle", "For
 KEYS = ("standard", "projection", "decimals", "show_units",
         "dim_size", "arrow_size", "arrow_style",
         "text_size", "font", "caption_size", "caption_font",
-        "thick", "thin", "hidden_new", "marks_new")
+        "thick", "thin", "hidden_new", "marks_new", "gears_simplified")
 
 
 def current(page=None):
@@ -54,7 +54,8 @@ def current(page=None):
             "caption_size": csize, "caption_font": cfont,
             "thick": thick, "thin": thin,
             "hidden_new": dk.GetBool("HiddenOnNewViews", False),
-            "marks_new": dk.GetBool("MarksOnNewViews", False)}
+            "marks_new": dk.GetBool("MarksOnNewViews", False),
+            "gears_simplified": dk.GetBool("SimplifiedGears", True)}
 
 
 def stored(page):
@@ -98,6 +99,8 @@ def set_defaults(s):
         lineweights.set_weights(s["thick"], s["thin"])
     dk.SetBool("HiddenOnNewViews", bool(s.get("hidden_new")))
     dk.SetBool("MarksOnNewViews", bool(s.get("marks_new")))
+    if "gears_simplified" in s:
+        dk.SetBool("SimplifiedGears", bool(s["gears_simplified"]))
 
 
 def style_dimension(obj, s=None):

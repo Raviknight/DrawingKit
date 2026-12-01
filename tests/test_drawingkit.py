@@ -669,6 +669,53 @@ class TestInsertView(DocTest):
         self.assertEqual(sorted(v.Name for v in extras), sorted([iso.Name, own.Name]))
 
 
+class TestSimplifiedGear(DocTest):
+    def _gear(self):
+        from PartDesign import InvoluteGearFeature
+        body = self.doc.addObject("PartDesign::Body", "GearBody")
+        g = InvoluteGearFeature.makeInvoluteGear("GearProfile")
+        body.addObject(g)
+        g.NumberOfTeeth = 30
+        g.Modules = 1.0
+        self.doc.recompute()
+        pad = body.newObject("PartDesign::Pad", "Pad")
+        pad.Profile = g
+        pad.Length = 8
+        self.doc.recompute()
+        return body
+
+    def test_detects_gears_only(self):
+        import Part
+        from DrawingKitTools import gears
+        info = gears.gear_info(self._gear())
+        self.assertAlmostEqual(info["pitch_r"], 15.0, places=6)      # m z / 2 from the profile
+        self.assertEqual(info["teeth"], 30)
+        self.assertAlmostEqual(info["tip_r"], 16.0, places=2)
+        self.assertIsNone(gears.gear_info(Part.makeBox(10, 10, 10)))
+        self.assertIsNone(gears.gear_info(Part.makeCylinder(10, 5)))
+        self.assertIsNone(gears.gear_info(self.box))
+
+    def test_simplify_and_back(self):
+        from DrawingKitTools import gears
+        body = self._gear()
+        page = core.create_page(self.doc, "A3", "Landscape")
+        group = core.add_standard_views(page, [body])
+        self.doc.recompute()
+        views = gears.simplify(group.Anchor)
+        self.doc.recompute()
+        self.assertTrue(gears.is_simplified(group.Anchor))
+        stand_in = group.Source[0]
+        self.assertTrue(core.same(getattr(stand_in, gears.GEAR_OF), body))
+        kinds = sorted(k for v in views for k, *_ in gears.pitch_geometry(v))
+        self.assertIn("circle", kinds)          # end-on: pitch circle
+        self.assertIn("line", kinds)            # from the side: pitch lines
+        self.assertTrue(all(getattr(v, gears.LINES) for v in views))
+        gears.simplify(group.Anchor, False)
+        self.doc.recompute()
+        self.assertTrue(core.same(group.Source[0], body))
+        self.assertFalse(any(getattr(v, gears.LINES, []) for v in group.Views))
+
+
 class TestDrawingProperties(DocTest):
     def setUp(self):
         super().setUp()
