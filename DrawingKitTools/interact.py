@@ -585,6 +585,28 @@ def trim_click_box(item):
     return changed
 
 
+def click_through(item):
+    """A leader lies over the views (so a section's solid cut face can't
+    hide it) but takes no click, hover or rubber-band pick: those go to
+    what is under it. Its symbol is what one clicks. True if anything
+    changed."""
+    changed = False
+    stack = [item]
+    while stack:
+        it = stack.pop()
+        if it.acceptedMouseButtons() != QtCore.Qt.NoButton:
+            it.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+            changed = True
+        if it.acceptHoverEvents():
+            it.setAcceptHoverEvents(False)
+            changed = True
+        if it.flags() & QtWidgets.QGraphicsItem.ItemIsSelectable:
+            it.setFlag(QtWidgets.QGraphicsItem.ItemIsSelectable, False)
+            changed = True
+        stack.extend(it.childItems())
+    return changed
+
+
 class ClickBoxes:
     """Keeps the page's DrawingKit symbols' frames tight: TechDraw draws
     them again on every redraw, hover and selection, so they are fitted
@@ -622,22 +644,41 @@ class ClickBoxes:
             self.timer.start()
 
     def _names(self):
+        """(symbol names, leader names) on the page."""
         from . import annot
         try:
-            return {o.Name for o in self.page.Views
-                    if annot.KIND in o.PropertiesList or annot.LEADER_OF in o.PropertiesList}
+            syms, leads = set(), set()
+            for o in self.page.Views:
+                props = o.PropertiesList
+                if annot.LEADER_OF in props:
+                    leads.add(o.Name)
+                elif annot.KIND in props:
+                    syms.add(o.Name)
+            return syms, leads
         except Exception:
-            return set()
+            return set(), set()
 
     def _trim(self, items):
-        names = self._names()
-        if not names:
+        syms, leads = self._names()
+        if not syms and not leads:
             return
         self.busy = True
         try:
             for it in items:
                 try:
-                    if it.data(0) == "QGIV" and it.data(1) in names and it.parentItem() is None:
+                    # only DrawingKit's own items are looked at further:
+                    # parentItem() on TechDraw's views can leave PySide
+                    # owning them, and they vanished with the wrapper
+                    if it.data(0) != "QGIV":
+                        continue
+                    name = it.data(1)
+                    if name not in leads and name not in syms:
+                        continue
+                    if it.parentItem() is not None:
+                        continue
+                    if name in leads:
+                        click_through(it)
+                    else:
                         trim_click_box(it)
                 except Exception:
                     continue

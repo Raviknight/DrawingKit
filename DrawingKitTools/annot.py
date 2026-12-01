@@ -926,7 +926,7 @@ def render(sym):
         _bodies[key] = sk.body
         _set_leader(sym, lead)
         if kind == "hatch":
-            under_everything(sym)       # Edit hatch picks by point; the view stays clickable
+            under_everything(sym, HATCH_UNDER)   # Edit hatch picks by point; the view stays clickable
         # the SVG lists editable texts in drawing order; remember that order
         order = []
         import re
@@ -959,16 +959,21 @@ def render(sym):
 LEADER = "DrawingKitLeader"          # on a symbol: the name of its leader object
 LEADER_OF = "DrawingKitLeaderOf"     # on a leader: the symbol it belongs to
 UNDER = -1                           # stack order below views and dimensions (0 and up)
+HATCH_UNDER = -2                     # hatches lowest: leaders cross them on top
+LEADER_OVER = 1                      # leaders over the views (a section's cut face is
+                                     # painted solid and hid them); the page lets clicks
+                                     # through them (interact.ClickBoxes)
 
 
-def under_everything(obj):
-    """Put a drawing under the views and dimensions (still above the
-    template), so it never catches a click meant for them."""
+def under_everything(obj, level=UNDER):
+    """Put a drawing at a stack order (by default under the views and
+    dimensions, still above the template, so it never catches a click meant
+    for them)."""
     vo = getattr(obj, "ViewObject", None)
     if vo is not None and hasattr(vo, "StackOrder"):
         try:
-            if vo.StackOrder != UNDER:
-                vo.StackOrder = UNDER
+            if vo.StackOrder != level:
+                vo.StackOrder = level
         except Exception:
             pass
 
@@ -994,8 +999,8 @@ def _remove(obj):
 
 
 def _set_leader(sym, lead):
-    """Draw (or remove) the symbol's leader as its own locked drawing under
-    everything else."""
+    """Draw (or remove) the symbol's leader as its own locked drawing, over
+    the views but never catching a click."""
     obj = leader_of(sym)
     if LEADER not in sym.PropertiesList:
         sym.addProperty("App::PropertyString", LEADER, "DrawingKit",
@@ -1035,13 +1040,13 @@ def _set_leader(sym, lead):
     svg, centre = lead.svg()
     obj.Symbol = svg
     obj.X, obj.Y = centre
-    under_everything(obj)
+    under_everything(obj, LEADER_OVER)
 
 
 def tidy_leaders(doc):
     """Leaders whose symbol is gone are removed; symbols drawn before
-    leaders were split off are drawn again (once); every leader and hatch
-    goes under the views. For documents opened in the GUI."""
+    leaders were split off are drawn again (once); every leader goes over
+    the views and every hatch under them. For documents opened in the GUI."""
     for o in list(doc.Objects):
         try:
             if LEADER_OF in o.PropertiesList:
@@ -1049,10 +1054,10 @@ def tidy_leaders(doc):
                 if owner is None or leader_of(owner) is not o:
                     _remove(o)
                 else:
-                    under_everything(o)
+                    under_everything(o, LEADER_OVER)
             elif is_annotation(o):
                 if getattr(o, KIND, "") == "hatch":
-                    under_everything(o)
+                    under_everything(o, HATCH_UNDER)
                 if LEADER not in o.PropertiesList or SVG_MARK not in (o.Symbol or ""):
                     render(o)              # drawn by an older DrawingKit
         except Exception as e:

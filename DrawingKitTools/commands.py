@@ -3721,7 +3721,7 @@ class AlignmentObserver:
 
     def tidy_opened(self, doc):
         """An opened drawing: dimensions FreeCAD moved to other edges put
-        back (see dimrefs), leaders and hatches under the views, symbols
+        back (see dimrefs), leaders over the views and hatches under them, symbols
         drawn by an older DrawingKit drawn again (their leaders split off,
         tight boxes), loose datums on a frame's edge attached to it."""
         name = doc.Name
