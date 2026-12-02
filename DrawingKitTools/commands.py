@@ -1260,8 +1260,9 @@ class ExplodedView:
                 "ToolTip": "An isometric view of an assembly with its parts moved apart in the "
                            "order they go together, with trail lines; balloons on it give the "
                            "parts list's item numbers. Pick the assembly and click where it "
-                           "goes. Select an exploded view and press it again to spread it "
-                           "more or less, bring it up to date, or remove it."}
+                           "goes. Shift + drag a part to move it along the way it comes off. "
+                           "Select an exploded view and press it again to spread it more or "
+                           "less, put dragged parts back, bring it up to date, or remove it."}
 
     def IsActive(self):
         return App.ActiveDocument is not None
@@ -1327,8 +1328,8 @@ class ExplodedView:
             after_new_views(page, [view])
             if c["trails"]:
                 QtCore.QTimer.singleShot(1500, lambda: _redraw_trails(view))
-            say("Exploded view of %s at %s. Balloons (Parts list / Balloon) give the parts "
-                "list's numbers." % (asm.Label, core.scale_text(s)))
+            say("Exploded view of %s at %s. Shift + drag a part to move it. Balloons (Parts "
+                "list / Balloon) give the parts list's numbers." % (asm.Label, core.scale_text(s)))
 
         _one_click(page, "Click where the exploded view goes (%s)." % core.scale_text(s),
                    lambda pt: [("rect", pt[0], pt[1], w * s, h * s)], place)
@@ -1337,9 +1338,19 @@ class ExplodedView:
         from . import explode
         st = explode.settings(explode.container_of(view))
         spread = float(st.get("spread", 1.0))
-        what = ui.choose("Exploded view", [("more", "Spread more"), ("less", "Spread less"),
-                                           ("update", "Bring up to date"), ("remove", "Remove it")])
+        choices = [("more", "Spread more"), ("less", "Spread less")]
+        if st.get("moves"):
+            choices.append(("back", "Put dragged parts back"))
+        choices += [("update", "Bring up to date"), ("remove", "Remove it")]
+        what = ui.choose("Exploded view", choices)
         if not what:
+            return
+        if what == "back":
+            run_in_transaction(doc, "DrawingKit exploded view",
+                               lambda: explode.update(view, moves={}))
+            doc.recompute()
+            QtCore.QTimer.singleShot(1500, lambda: _redraw_trails(view))
+            say("Dragged parts put back")
             return
         if what == "remove":
             run_in_transaction(doc, "DrawingKit remove exploded view", lambda: explode.remove(view))

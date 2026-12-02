@@ -5883,6 +5883,63 @@ class TestExplodedView(DocTest):
         self.assertIn("Sub", names)
         self.assertNotIn("Pin", names)
 
+    def _link(self, view, name):
+        from DrawingKitTools import explode
+        return [l for l in explode.container_of(view).Group
+                if explode.original(l).Name == name][0]
+
+    def test_drag_a_part_keeps_the_rest_still(self):
+        from DrawingKitTools import drafting, explode
+        v = explode.add_exploded_view(self.page, self.asm)
+        self.doc.recompute()
+        bolt, plate = self._link(v, "Bolt"), self._link(v, "Plate")
+        import Part
+        from DrawingKitTools import annot
+        bb = explode.part_outline(v, bolt)
+        head = annot.view_point(v, core.model_to_local(v, Part.getShape(bolt).BoundBox.Center))
+        self.assertEqual(explode.original(explode.part_under(v, *head)).Name, "Bolt")
+        # the explode axis (z) is drawn straight up in the isometric view: a
+        # drag up 10 mm moves the bolt 10 mm up the paper, a drag across none
+        move = explode.drag_move(v, 0.0, 10.0)
+        self.assertLess(abs(move.x) + abs(move.y), 1e-9)
+        mx, my = explode.drawn_move(v, move)
+        self.assertAlmostEqual(mx, 0.0, places=6)
+        self.assertAlmostEqual(my, 10.0, places=6)
+        self.assertLess(explode.drag_move(v, 10.0, 0.0).Length, 1e-9)
+        # balloons on the bolt and on the plate
+        pb = explode.part_outline(v, plate)
+        on_plate = annot.view_point(v, core.model_to_local(
+            v, Part.getShape(plate).BoundBox.Center + App.Vector(0, 0, 5)))   # its top, mid-way
+        self.assertEqual(explode.original(explode.part_under(v, *on_plate)).Name, "Plate")
+        b_bolt = drafting.add_balloon(self.page, v, head, (head[0] + 20, head[1] + 10), "2")
+        b_plate = drafting.add_balloon(self.page, v, on_plate, (on_plate[0] - 30, on_plate[1]), "1")
+        self.doc.recompute()
+
+        def origin(b):
+            cx, cy = core.view_center(v)
+            s = core.view_scale(v)
+            return cx + float(b.OriginX) * s, cy + float(b.OriginY) * s
+
+        explode.drag_part(v, bolt, move)
+        self.doc.recompute()
+        pb2 = explode.part_outline(v, plate)
+        for a, b in zip(pb, pb2):
+            self.assertAlmostEqual(a, b, places=3)             # the plate stays put
+        bb2 = explode.part_outline(v, bolt)
+        self.assertAlmostEqual(bb2[1] - bb[1], 10.0, places=3)   # the bolt went up 10 mm
+        self.assertAlmostEqual(bb2[0], bb[0], places=3)
+        ox, oy = origin(b_bolt)
+        self.assertAlmostEqual(ox, head[0], places=3)
+        self.assertAlmostEqual(oy, head[1] + 10.0, places=3)  # its balloon with it
+        ox, oy = origin(b_plate)
+        self.assertAlmostEqual(ox, on_plate[0], places=3)
+        self.assertAlmostEqual(oy, on_plate[1], places=3)
+        # the bolt's trail line runs on to where it is now; put back, as planned
+        c = explode.container_of(v)
+        self.assertGreater(explode.offsets(c)["Bolt"].z, explode.offsets(c)["Bolt001"].z)
+        explode.update(v, moves={})
+        self.assertAlmostEqual(explode.offsets(c)["Bolt"].z, explode.offsets(c)["Bolt001"].z)
+
 
 class TestSideHoleCallouts(DocTest):
     """Holes seen from the side (radial holes in a turned part) get a leader

@@ -406,20 +406,24 @@ def trail_segments(view):
     rot = _frame(ax)
     inv = rot.inverted()
     segs = []
+    moved = offsets(container)
     for link in container.Group:
         part = getattr(link, EXPLODED_OF, None)
         if part is None:
             continue
-        d = float(st.get("dists", {}).get(part.Name, 0.0))
-        if abs(d) < 1e-6:
+        total = moved.get(part.Name, App.Vector())
+        if total.Length < 1e-6:
             continue
+        d = total.dot(ax)
         s = core.shape_of(part)
         if s is None:
             continue
         (lo, hi, fp), = _boxes([s], ax)
         cx, cy = (fp[0] + fp[2]) / 2.0, (fp[1] + fp[3]) / 2.0
-        start = inv.multVec(App.Vector(cx, cy, lo if d > 0 else hi))   # where it sat
-        end = start + ax * d
+        # from its leading end where it sat (its middle for a move across)
+        z = lo if d > 1e-6 else (hi if d < -1e-6 else (lo + hi) / 2.0)
+        start = inv.multVec(App.Vector(cx, cy, z))
+        end = start + total
         a = core.model_to_local(view, start, shape)
         b = core.model_to_local(view, end, shape)
         if abs(a[0] - b[0]) > 1e-6 or abs(a[1] - b[1]) > 1e-6:
@@ -479,6 +483,130 @@ def move_part(view, part, delta):
     new = old + App.Vector(delta)
     moves[part.Name] = [new.x, new.y, new.z]
     return update(view, moves=moves)
+
+
+# ---------------------------------------------------------------------------
+# Moving a part with the mouse
+# ---------------------------------------------------------------------------
+PICK_TOL = 2.5          # paper mm the line of sight may pass from a part
+
+
+def part_under(view, x, y):
+    """The part (its link in the hidden container) of an exploded view under
+    page point (x, y), the one nearest the viewer; None if none."""
+    from . import drafting
+    if container_of(view) is None:
+        return None
+    try:
+        _item, obj = drafting.part_at(view, x, y, tol=PICK_TOL / core.view_scale(view))
+    except Exception:
+        return None
+    return obj if obj is not None and getattr(obj, EXPLODED_OF, None) is not None else None
+
+
+def drag_move(view, dx, dy):
+    """The 3D move for a drag of (dx, dy) page mm: along the explode axis
+    by as much as the drag goes along it as drawn; in the paper's plane
+    when the axis points (nearly) at the viewer."""
+    st = settings(container_of(view))
+    ax = App.Vector(*st.get("axis", (0, 0, 1)))
+    ax.normalize()
+    _d, right, up = core.view_axes(view)
+    s = core.view_scale(view)
+    a0, a1 = ax.dot(right) * s, ax.dot(up) * s
+    n2 = a0 * a0 + a1 * a1
+    if n2 > (0.3 * s) ** 2:
+        return ax * ((dx * a0 + dy * a1) / n2)
+    return (right * dx + up * dy) * (1.0 / s)
+
+
+def drawn_move(view, move):
+    """(dx, dy) page mm a 3D move shows as in the view."""
+    _d, right, up = core.view_axes(view)
+    s = core.view_scale(view)
+    return move.dot(right) * s, move.dot(up) * s
+
+
+def part_outline(view, link):
+    """Page box (x0, y0, x1, y1) round a part of an exploded view as drawn."""
+    import Part
+    from . import annot
+    shape = core.source_shape(view.Source)
+    bb = Part.getShape(link).BoundBox
+    pts = [annot.view_point(view, core.model_to_local(view, App.Vector(x, y, z), shape))
+           for x in (bb.XMin, bb.XMax) for y in (bb.YMin, bb.YMax) for z in (bb.ZMin, bb.ZMax)]
+    return (min(p[0] for p in pts), min(p[1] for p in pts),
+            max(p[0] for p in pts), max(p[1] for p in pts))
+
+
+def drag_part(view, link, move):
+    """Move one part of an exploded view by ``move`` (3D) as a drag does:
+    the rest of the sheet stays where it was. TechDraw centres a view on
+    its parts' box, so moving one part would shift the whole drawing: the
+    view is put back, and the balloons, dimension texts and DrawingKit
+    symbols on it with it. Balloons and symbols pointing at the part go
+    with the part. Returns the view."""
+    import Part
+    from . import annot, drafting
+    container = container_of(view)
+    if container is None:
+        raise ValueError("%s is not an exploded view" % view.Label)
+    page = view.findParentPage() if hasattr(view, "findParentPage") else None
+    fixed = next((l for l in container.Group if not core.same(l, link)), None)
+    if fixed is None:
+        return move_part(view, link, move)
+    q = Part.getShape(fixed).BoundBox.Center
+    before = annot.view_point(view, core.model_to_local(view, q))
+    s = core.view_scale(view)
+    cx, cy = core.view_center(view)
+    views = list(page.Views) if page is not None else []
+    items = drafting.bom_items(view.Source)
+    shapes = drafting.seen_shapes(view, items)
+
+    def on_part(px, py):
+        try:
+            _it, o = drafting.part_at(view, px, py, items, shapes)
+        except Exception:
+            return False
+        return o is not None and core.same(o, link)
+
+    balloons = [b for b in views if b.isDerivedFrom("TechDraw::DrawViewBalloon")
+                and core.same(getattr(b, "SourceView", None), view)]
+    with_part = set(b.Name for b in balloons
+                    if on_part(cx + float(b.OriginX) * s, cy + float(b.OriginY) * s))
+    symbols = [o for o in views if annot.is_annotation(o)
+               and getattr(o, annot.ANCHOR_KIND, "") == "view"
+               and core.same(getattr(o, annot.LINK, None), view)]
+    for o in symbols:
+        a = getattr(o, annot.ANCHOR)
+        if on_part(*annot.view_point(view, (a.x, a.y))):
+            with_part.add(o.Name)
+    dimensions = [d for d in views if d.isDerivedFrom("TechDraw::DrawViewDimension")
+                  and d.References2D and core.same(d.References2D[0][0], view)]
+
+    move_part(view, link, move)
+
+    after = annot.view_point(view, core.model_to_local(view, q))
+    hx, hy = after[0] - before[0], after[1] - before[1]
+    view.X, view.Y = float(view.X) - hx, float(view.Y) - hy
+    mx, my = drawn_move(view, move)
+    for b in balloons:
+        fx, fy = (hx + mx, hy + my) if b.Name in with_part else (hx, hy)
+        b.OriginX, b.OriginY = float(b.OriginX) + fx / s, float(b.OriginY) + fy / s
+        b.X, b.Y = float(b.X) + fx / s, float(b.Y) + fy / s
+    for o in symbols:
+        fx, fy = (hx + mx, hy + my) if o.Name in with_part else (hx, hy)
+        a = getattr(o, annot.ANCHOR)
+        setattr(o, annot.ANCHOR, App.Vector(a.x + fx / s, a.y + fy / s, a.z))
+    for d in dimensions:
+        d.X, d.Y = float(d.X) + hx, float(d.Y) + hy
+    view.Document.recompute()
+    if page is not None:
+        try:
+            annot.refresh_page(page)        # symbols to their anchors, trail lines
+        except Exception as e:
+            App.Console.PrintWarning("DrawingKit exploded view: %s\n" % e)
+    return view
 
 
 def remove(view):

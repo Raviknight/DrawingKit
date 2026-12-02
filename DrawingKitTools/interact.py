@@ -444,6 +444,8 @@ class DragAnywhere(QtCore.QObject):
                     QtCore.QTimer.singleShot(0, lambda: editing.edit(obj))
                     return True
                 return False
+            if self._part_drag_event(t, event):
+                return True
             if t == QtCore.QEvent.MouseButtonPress:
                 self.press, self.dragging = None, False
                 if event.button() != QtCore.Qt.LeftButton or \
@@ -514,6 +516,89 @@ class DragAnywhere(QtCore.QObject):
             App.Console.PrintWarning("DrawingKit drag: %s\n" % e)
             self.press, self.dragging = None, False
         return False
+
+    # -- Shift-drag a part of an exploded view ------------------------------
+    part_press = None          # (screen pos, page pt, view, link, outline box)
+    part_ghost = None
+
+    def _part_drag_event(self, t, event):
+        """Shift + drag on a part of an exploded view moves that part (along
+        the explode axis). True if the event is used up."""
+        if t == QtCore.QEvent.MouseButtonPress:
+            self._end_part_drag()
+            if event.button() != QtCore.Qt.LeftButton or \
+                    (event.modifiers() & (QtCore.Qt.ShiftModifier | QtCore.Qt.AltModifier
+                                          | QtCore.Qt.ControlModifier)) != QtCore.Qt.ShiftModifier:
+                return False
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            if not self._scene_item_is_geometry(pos):
+                return False
+            from . import explode
+            x, y = to_page(self.gview.mapToScene(pos))
+            view = _view_under(self.page, x, y)
+            if view is None or not explode.is_exploded(view):
+                return False
+            link = explode.part_under(view, x, y)
+            if link is None:
+                return False
+            self.part_press = (pos, (x, y), view, link, explode.part_outline(view, link))
+            return True            # not TechDraw's shift-click (adding to the selection)
+        if self.part_press is None:
+            return False
+        if t not in (QtCore.QEvent.MouseMove, QtCore.QEvent.MouseButtonRelease):
+            return False
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        start_pos, start_pt, view, link, box = self.part_press
+        from . import explode
+        if t == QtCore.QEvent.MouseMove:
+            if not (event.buttons() & QtCore.Qt.LeftButton):
+                self._end_part_drag()
+                return False
+            if self.part_ghost is None:
+                if (pos - start_pos).manhattanLength() < DRAG_THRESHOLD_PX:
+                    return True
+                tl, br = to_scene(box[0], box[3]), to_scene(box[2], box[1])
+                g = QtWidgets.QGraphicsRectItem(QtCore.QRectF(tl, br))
+                g.setPen(_pen("#1f77b4", dashed=True))
+                g.setZValue(1e6)
+                self.gview.scene().addItem(g)
+                self.part_ghost = g
+                QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.ClosedHandCursor)
+            x, y = to_page(self.gview.mapToScene(pos))
+            move = explode.drag_move(view, x - start_pt[0], y - start_pt[1])
+            mx, my = explode.drawn_move(view, move)
+            k = rez()
+            self.part_ghost.setPos(mx * k, -my * k)
+            return True
+        if t == QtCore.QEvent.MouseButtonRelease:
+            dragged = self.part_ghost is not None
+            move = None
+            if dragged:
+                x, y = to_page(self.gview.mapToScene(pos))
+                move = explode.drag_move(view, x - start_pt[0], y - start_pt[1])
+            self._end_part_drag()
+            if move is not None and move.Length > 1e-6:
+                from . import commands
+
+                def apply():
+                    commands.run_in_transaction(view.Document, "DrawingKit move exploded part",
+                                                lambda: explode.drag_part(view, link, move))
+                    # trail lines once TechDraw has drawn the parts' new places
+                    QtCore.QTimer.singleShot(1500, lambda: commands._redraw_trails(view))
+                QtCore.QTimer.singleShot(0, apply)
+            Gui.Selection.clearSelection()
+            return True
+        return False
+
+    def _end_part_drag(self):
+        if self.part_ghost is not None:
+            try:
+                self.gview.scene().removeItem(self.part_ghost)
+            except Exception:
+                pass
+            self.part_ghost = None
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self.part_press = None
 
     @staticmethod
     def _move_target(view):
