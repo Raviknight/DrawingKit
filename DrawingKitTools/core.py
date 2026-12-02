@@ -1254,11 +1254,11 @@ def fit_to_page(page):
 def set_detail_scale(det, scale):
     """Set a detail view's scale; its caption follows if it still shows the
     old scale as DrawingKit wrote it."""
-    from . import standards
+    from . import standards, captions
     old = view_scale(det)
     try:
-        if det.Caption == standards.detail_caption(det.Reference, scale_text(old)):
-            det.Caption = standards.detail_caption(det.Reference, scale_text(scale))
+        if captions.text(det) == standards.detail_caption(det.Reference, scale_text(old)):
+            captions.set_text(det, standards.detail_caption(det.Reference, scale_text(scale)))
     except Exception:
         pass
     page = None
@@ -1336,10 +1336,12 @@ def set_section_scale(view, scale):
             known = {standards.section_caption(letter, std) for std in ("ASME", "ISO")}
             known |= {standards.section_caption(letter, std, scale_text(view_scale(view)))
                       for std in ("ASME", "ISO")}
-            if view.Caption in known or not view.Caption:
+            from . import captions
+            cap = captions.text(view)
+            if cap in known or not cap:
                 own = abs(scale - page_scale) > 1e-9
-                view.Caption = standards.section_caption(
-                    letter, None, scale_text(scale) if own else None)
+                captions.set_text(view, standards.section_caption(
+                    letter, None, scale_text(scale) if own else None))
         except Exception:
             pass
     anchors = dimension_anchors(page, [view]) if page is not None else {}

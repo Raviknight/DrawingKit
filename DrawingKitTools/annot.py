@@ -1626,6 +1626,11 @@ def refresh_page(page):
         explode.refresh_page(page)    # trail lines follow the parts
     except Exception:
         pass
+    try:
+        from . import captions
+        captions.clear_page(page)     # section captions off the dimension lines
+    except Exception:
+        pass
     return refresh(annotations_on(page))
 
 

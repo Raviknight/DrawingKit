@@ -157,6 +157,11 @@ def set_caption_style(size=None, font=None):
             try:
                 if not v.isDerivedFrom("TechDraw::DrawView") or "Caption" not in v.PropertiesList:
                     continue
+                from . import captions
+                if captions.moved(v):
+                    captions.place(v)         # DrawingKit's own: in the new size and font
+                    n += 1
+                    continue
                 if not v.Caption and not getattr(getattr(v, "ViewObject", None), "KeepLabel", False):
                     continue
                 c = v.Caption                 # a change to it draws the caption again

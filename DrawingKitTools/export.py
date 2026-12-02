@@ -204,6 +204,13 @@ def export_pages(pages, path, fmt, characteristics=None):
     characteristics list inside it and beside it."""
     fmt = fmt.lower()
     try:
+        from . import captions
+        moved = sum(captions.clear_page(p) for p in pages)   # captions off the dimension lines
+        if moved:
+            pages[0].Document.recompute()
+    except Exception as e:
+        _warn("captions: %s" % e)
+    try:
         from . import sheetcheck
         sheetcheck.report(pages)        # texts on part lines, tables off the frame
     except Exception as e:

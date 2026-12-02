@@ -75,7 +75,11 @@ def dimension_line_box(dim, half=0.6):
 
 def caption_box(view):
     """Page rectangle of the caption TechDraw writes under a section or
-    detail view ('SECTION A-A', 'DETAIL B (2 : 1)')."""
+    detail view ('SECTION A-A', 'DETAIL B (2 : 1)'), or of DrawingKit's
+    when it has moved the caption aside."""
+    from . import captions
+    if captions.moved(view):
+        return captions.box(view)
     text = ""
     if view.isDerivedFrom("TechDraw::DrawViewSection"):
         text = "SECTION %s-%s" % (view.SectionSymbol, view.SectionSymbol)

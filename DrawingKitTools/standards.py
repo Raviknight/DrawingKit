@@ -460,15 +460,15 @@ def apply_to_page(page):
     """Bring an existing sheet's DrawingKit-made items into line with the
     current standard: section/detail captions, weld lines and the dimension
     style. Returns how many items changed."""
-    from . import annot, core
+    from . import annot, core, captions
     n = 0
     std = current()
     for v in page.Views:
         try:
             if v.isDerivedFrom("TechDraw::DrawViewDetail"):
                 cap = detail_caption(v.Reference, core.scale_text(core.view_scale(v)), std)
-                if v.Caption != cap:
-                    v.Caption = cap
+                if captions.text(v) != cap:
+                    captions.set_text(v, cap)
                     n += 1
             elif v.isDerivedFrom("TechDraw::DrawViewSection"):
                 own = None
@@ -477,8 +477,8 @@ def apply_to_page(page):
                     if group is None or abs(core.view_scale(v) - core.view_scale(group)) > 1e-9:
                         own = core.scale_text(core.view_scale(v))
                 cap = section_caption(v.SectionSymbol, std, own)
-                if v.Caption != cap:
-                    v.Caption = cap
+                if captions.text(v) != cap:
+                    captions.set_text(v, cap)
                     n += 1
             elif getattr(v, annot.KIND, "") == "weld":
                 p = annot._params(v)

@@ -347,6 +347,48 @@ class TestSectionsAndFit(DocTest):
         self.assertIn("Up-to-date", b.State)
         self.assertGreater(len(a.getVisibleEdges()), 0)
 
+    def test_caption_slides_off_a_line_and_back(self):
+        from DrawingKitTools import captions, clearance
+        sec = core.add_section(self.page, self.front)
+        self.doc.recompute()
+        cap = sec.Caption
+        self.assertTrue(cap.strip())
+        self.assertEqual(captions.text(sec), cap)
+        b0 = captions.box(sec, 0.0)
+        mid = (b0[0] + b0[2]) / 2.0
+        real = captions._segments
+        try:
+            # a dimension line running down through the caption's middle
+            captions._segments = lambda page, view: ([((mid, b0[3] + 20.0), (mid, b0[1] - 20.0))], [])
+            self.assertTrue(captions.clear(sec))
+            self.assertTrue(captions.moved(sec))
+            self.assertEqual(sec.Caption, "")                  # TechDraw's own is empty
+            self.assertEqual(captions.text(sec), cap)          # the text is kept
+            b = captions.box(sec)
+            self.assertTrue(b[2] < mid - 0.9 or b[0] > mid + 0.9, b)   # clear of the line
+            self.assertEqual(clearance.caption_box(sec), b)
+            note_name = captions._state(sec)["note"]
+            self.assertIsNotNone(self.doc.getObject(note_name))
+            # a new text goes to the moved caption
+            captions.set_text(sec, cap + " SCALE 2 : 1")
+            self.assertEqual(sec.Caption, "")
+            self.assertEqual(captions.text(sec), cap + " SCALE 2 : 1")
+            captions.set_text(sec, cap)
+            # the line gone: back to the middle, TechDraw's own again
+            captions._segments = lambda page, view: ([], [])
+            self.assertTrue(captions.clear(sec))
+            self.assertFalse(captions.moved(sec))
+            self.assertEqual(sec.Caption, cap)
+            self.assertIsNone(self.doc.getObject(note_name))
+            # moved by hand: clear leaves it
+            captions.move(sec, 30.0)
+            self.assertFalse(captions.clear(sec))
+            self.assertAlmostEqual(captions.shift(sec), 30.0)
+            captions.move(sec, 0.0)
+            self.assertEqual(sec.Caption, cap)
+        finally:
+            captions._segments = real
+
     def test_section_matches_techdraw_direction_rules(self):
         sec = core.add_section(self.page, self.front, direction="Right")
         # TechDraw "Right": normal = -base X direction, X dir = base direction
