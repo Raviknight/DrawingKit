@@ -1388,6 +1388,34 @@ def nearest_edge(view, local, max_dist=None):
     return best[1], best[2]
 
 
+DATUM_OUT = 12.0         # paper mm a datum box sits out from a dimension's end
+DATUM_ASIDE = (16.0, 9.0)   # out and aside when the dimension's text is past that end
+
+
+def _datum_off_dimension(dim, ax, ay, sdir):
+    """Default offset of a datum box from a dimension's end: straight out,
+    or, when the dimension's text (and the leader to it, as drawn in the
+    Referencing styles) lies past that end, out and to the side away from
+    the text."""
+    straight = (sdir[0] * DATUM_OUT, sdir[1] * DATUM_OUT)
+    try:
+        from . import clearance
+        b = clearance.dimension_label_box(dim)
+    except Exception:
+        b = None
+    if not b:
+        return straight
+    tx, ty = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+    along = (tx - ax) * sdir[0] + (ty - ay) * sdir[1]
+    if along <= 0.5:
+        return straight              # the text is between the arrows (or the other end)
+    nx, ny = -sdir[1], sdir[0]
+    if (tx - ax) * nx + (ty - ay) * ny > 0:
+        nx, ny = -nx, -ny            # aside, away from the text
+    out, aside = DATUM_ASIDE
+    return (sdir[0] * out + nx * aside, sdir[1] * out + ny * aside)
+
+
 def add_datum(page, x, y, letter=None, box=None, dimension=None, dim_end=1, frame=None):
     """Datum flag on the feature at page (x, y), on a dimension's end, or
     (``frame``) hanging from a feature control frame (ASME Y14.5: the
@@ -1414,7 +1442,7 @@ def add_datum(page, x, y, letter=None, box=None, dimension=None, dim_end=1, fram
         p0, p1, (ux, uy) = dimension_ends(dimension)
         (ax, ay), sdir = (p1, (ux, uy)) if dim_end else (p0, (-ux, -uy))
         params = {"letter": letter}
-        default = (sdir[0] * 12.0, sdir[1] * 12.0)
+        default = _datum_off_dimension(dimension, ax, ay, sdir)
         off = default if box is None else (box[0] - ax, box[1] - ay)
         return _new(page, "datum", "Datum %s" % letter, params, "dim", dimension,
                     (dim_end, 0), off, avoid="default" if box is None else "explicit")

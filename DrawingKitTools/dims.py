@@ -246,6 +246,31 @@ def drop_leading_zero(text):
     return _LEAD.sub("", text or "")
 
 
+EQUAL_SIGN = " ± "      # as TechDraw joins a ± tolerance to its value
+
+
+def equal_tolerance_text(dim):
+    """' ± .002' for a ± tolerance TechDraw would add to the value, else ''.
+    A value DrawingKit writes out (Arbitrary) gets no tolerance from
+    TechDraw, so it is written in with the value."""
+    try:
+        if not dim.EqualTolerance or dim.TheoreticalExact or not dim.ArbitraryTolerances:
+            return ""
+        if abs(_mm(dim.OverTolerance)) < 1e-12:
+            return ""
+    except Exception:
+        return ""
+    over = re.sub(r"^\s*[+±]\s*", "", dim.FormatSpecOverTolerance or "")
+    return EQUAL_SIGN + over if over else ""
+
+
+def strip_equal_tolerance(dim, text):
+    """A written-out value without the ± tolerance written in with it."""
+    if getattr(dim, FORMAT_PROP, "") and EQUAL_SIGN in (text or ""):
+        return text.split(EQUAL_SIGN, 1)[0]
+    return text
+
+
 def value_spec(dim):
     """The format spec a dimension's value goes through, even when DrawingKit
     writes the value out itself."""
@@ -304,7 +329,8 @@ def style_value(dim, value=None):
     if _is_angle(dim):
         return False
     own = FORMAT_PROP in dim.PropertiesList and bool(getattr(dim, FORMAT_PROP, ""))
-    if own and dim.Arbitrary and not written_out(dim.FormatSpec, getattr(dim, FORMAT_PROP)):
+    if own and dim.Arbitrary and not written_out(strip_equal_tolerance(dim, dim.FormatSpec),
+                                                 getattr(dim, FORMAT_PROP)):
         # typed over by hand: the text is the user's now
         setattr(dim, FORMAT_PROP, "")
         return True
@@ -329,6 +355,7 @@ def style_value(dim, value=None):
     text = drop_leading_zero(textlayer._fmt(spec, value))
     if not own and text == textlayer._fmt(spec, value):
         return False              # nothing to drop: TechDraw writes it as it is
+    text += equal_tolerance_text(dim)
     if FORMAT_PROP not in dim.PropertiesList:
         dim.addProperty("App::PropertyString", FORMAT_PROP, "DrawingKit",
                         "Format of the value DrawingKit writes out (ASME inch: no "

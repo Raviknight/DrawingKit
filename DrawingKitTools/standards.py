@@ -282,11 +282,15 @@ def keep_text_clear(dim):
     along = "Oriented" in style or abs(ux) >= abs(uy)
     height = fs * max(1.5, 2.4 * adj) if stacked else fs * 1.5
     size = width if along else height
-    half = size / 2.0 + ARROW_ROOM
+    inline = along and "Oriented" not in style
+    # level text on the line's own run, outside: clear of the arrow's tail
+    # (TechDraw draws it across the text, over the gap it cuts for it)
+    half = size / 2.0 + (tail_room(dim, fs) if inline else ARROW_ROOM)
     if t < lo - 0.5 or t > hi + 0.5:
         # outside already: only make sure the text clears the extension line
-        if along and "Oriented" not in style:
-            inner = size / 2.0 + 1.0
+        # and the arrow's tail
+        if inline:
+            inner = half
             if lo - inner < t < lo - 0.5:
                 new_t = lo - inner
             elif hi + 0.5 < t < hi + inner:
@@ -309,6 +313,12 @@ def keep_text_clear(dim):
     dim.X = float(dim.X) + ux * (new_t - t)
     dim.Y = float(dim.Y) + uy * (new_t - t)
     return True
+
+
+def tail_room(dim, fs):
+    """Paper mm from an extension line to text on the line's run outside
+    it: the arrow's tail (twice its length), the label's padding and a gap."""
+    return 2.0 * _arrow_size(dim) + 0.2 * fs + 1.0
 
 
 def _arrow_size(dim):
@@ -348,12 +358,25 @@ def _level_text_on_view(dim, view, lx, ly, width, height, gap=1.0):
     return False
 
 
+def _level_line(dim):
+    """True if a straight dimension's line runs more across than up and
+    down (level text lies along it)."""
+    from . import annot
+    try:
+        _p0, _p1, (ux, uy) = annot.dimension_ends(dim)
+    except Exception:
+        return False
+    return abs(ux) >= abs(uy)
+
+
 def fit_text_style(dim):
-    """ASME Inlined runs the dimension line through text placed outside
-    the extension lines; such a dimension is drawn ASME Referencing (the
-    text on its own short line) instead, and back to Inlined when its text
-    is between the extension lines again. Styles set by hand are left
-    alone. GUI only. Returns True if the style changed."""
+    """ASME Inlined runs a sloping or up-and-down dimension line through
+    level text placed outside the extension lines; such a dimension is
+    drawn ASME Referencing (the text on its own short line) instead, and
+    back to Inlined when its text is between the extension lines again (or
+    the line is level: Inlined cuts a level line round the text, while
+    Referencing would run it through). Styles set by hand are left alone.
+    GUI only. Returns True if the style changed."""
     vo = getattr(dim, "ViewObject", None)
     if vo is None or "StandardAndStyle" not in vo.PropertiesList:
         return False
@@ -364,6 +387,10 @@ def fit_text_style(dim):
     out = text_outside(dim)
     if out is None:
         return False
+    if out and _level_line(dim):
+        # a level line: Referencing puts it at the text's mid-height and
+        # never breaks it, so it runs through the text; Inlined cuts it
+        out = False
     if out and style == "ASME Inlined":
         before = _line_x(dim)
         vo.StandardAndStyle = "ASME Referencing"

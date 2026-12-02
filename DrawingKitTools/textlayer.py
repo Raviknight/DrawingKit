@@ -193,7 +193,8 @@ def printed_text(dim):
     but no tolerance ('⌀10', '4X ⌀.250', '0.600')."""
     spec = dim.FormatSpec or ""
     if dim.Arbitrary:
-        return spec
+        from . import dims
+        return dims.strip_equal_tolerance(dim, spec)
     k = _length_factor(dim)
     try:
         value = float(dim.getRawValue()) / k

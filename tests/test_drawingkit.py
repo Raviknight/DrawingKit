@@ -2367,7 +2367,8 @@ class TestEditDimension(DocTest):
             self.dims.set_dimension(d, decimals=3, tol="symmetric", upper=0.005)
             want = ("%.3f" % (raw / 25.4))
             want = want[1:] if want.startswith("0.") else want
-            self.assertEqual(d.FormatSpec, want)
+            # TechDraw adds no ± to a written-out value: it is written in
+            self.assertEqual(d.FormatSpec, want + " ± .005")
             self.assertEqual(d.FormatSpecOverTolerance, ".005")
             self.assertEqual(self.dims.read_dimension(d)["decimals"], 3)
             self.assertFalse(self.dims.is_limits(d))
@@ -6002,3 +6003,95 @@ class TestForgeBatch6(DocTest):
                 self.assertEqual(standards.keep_text_clear(d), thrown, arrow)
         finally:
             standards.text_style, standards._arrow_size = real, real_arrow
+
+
+class TestForgeBatch7(TestForgeBatch6):
+    """Forge's problems 14-16 (1 December, third pass)."""
+
+    def _bar(self, page, length=8):
+        import Part
+        part = self.doc.addObject("Part::Feature", "Bar")
+        part.Shape = Part.makeBox(length, 10, 10)
+        self.doc.recompute()
+        v = core.insert_view(page, [part], App.Vector(0, 0, 1), App.Vector(1, 0, 0), (130, 150))
+        self.doc.recompute()
+        d = self._dim(page, v, "DistanceX",
+                      lambda vs: (min(vs, key=lambda t: (t[1].Point.x, t[1].Point.y)),
+                                  max(vs, key=lambda t: (t[1].Point.x, -t[1].Point.y))))
+        d.FormatSpec = "%.1f"
+        return v, d
+
+    def test_thrown_level_text_clears_the_arrow_tail(self):
+        from DrawingKitTools import annot, standards, clearance
+        page = core.create_page(self.doc, "A3", "Landscape")
+        v, d = self._bar(page)
+        p0, p1, _u = annot.dimension_ends(d)
+        cx, cy = core.view_center(v)
+        real = standards.text_style
+        try:
+            standards.text_style = lambda dim: "ASME Inlined"
+            fs = clearance._dim_font(d)
+            room = standards.tail_room(d, fs)
+            self.assertGreaterEqual(room, 2 * standards._arrow_size(d))
+            # asked 3 mm right of the span: moved out past the tail
+            d.X, d.Y = p1[0] + 3.0 - cx, 12.0
+            self.assertTrue(standards.keep_text_clear(d))
+            b = clearance.dimension_label_box(d)
+            # the text's near edge past the tail (the box is a little wider)
+            self.assertGreater(b[0] + 1.0, p1[0] + 2 * standards._arrow_size(d))
+            # already clear: left alone
+            self.assertFalse(standards.keep_text_clear(d))
+        finally:
+            standards.text_style = real
+
+    def test_level_line_counts_as_level(self):
+        # fit_text_style keeps such a line Inlined (it needs the GUI)
+        from DrawingKitTools import standards
+        page = core.create_page(self.doc, "A3", "Landscape")
+        v, d = self._bar(page)
+        self.assertTrue(standards._level_line(d))
+        d.Type = "DistanceY"
+        self.doc.recompute()
+        self.assertFalse(standards._level_line(d))
+
+    def test_inch_symmetric_tolerance_is_written_with_the_value(self):
+        from DrawingKitTools import dims, textlayer
+        d = self.doc.addObject("TechDraw::DrawViewDimension", "Dim")
+        real = dims.no_leading_zero
+        try:
+            dims.no_leading_zero = lambda: True
+            d.Type = "Distance"
+            d.FormatSpec = "%.3f"
+            d.EqualTolerance = True
+            d.ArbitraryTolerances = True
+            d.OverTolerance = 0.002
+            d.UnderTolerance = -0.002
+            d.FormatSpecOverTolerance = ".002"
+            self.assertEqual(dims.equal_tolerance_text(d), " ± .002")
+            self.assertTrue(dims.style_value(d, value=0.640 * 25.4))
+            self.assertEqual(d.FormatSpec, ".640 ± .002")
+            # the value alone where the text layer asks for it, and the
+            # written-out value is still DrawingKit's (not typed by hand)
+            self.assertEqual(textlayer.printed_text(d), ".640")
+            self.assertFalse(dims.style_value(d, value=0.640 * 25.4))
+            self.assertEqual(dims.read_dimension(d)["tol"], "symmetric")
+            d.EqualTolerance = False
+            self.assertEqual(dims.equal_tolerance_text(d), "")
+        finally:
+            dims.no_leading_zero = real
+
+    def test_datum_box_steps_aside_from_text_past_its_end(self):
+        from DrawingKitTools import annot, clearance
+        real = clearance.dimension_label_box
+        try:
+            # text past the end at (10, 0), along +x: aside, away from it
+            clearance.dimension_label_box = lambda dim: (14.0, 1.0, 24.0, 5.0)
+            ox, oy = annot._datum_off_dimension(None, 10.0, 0.0, (1.0, 0.0))
+            self.assertAlmostEqual(ox, annot.DATUM_ASIDE[0])
+            self.assertAlmostEqual(oy, -annot.DATUM_ASIDE[1])
+            # text between the arrows: straight out
+            clearance.dimension_label_box = lambda dim: (0.0, 1.0, 6.0, 5.0)
+            self.assertEqual(annot._datum_off_dimension(None, 10.0, 0.0, (1.0, 0.0)),
+                             (annot.DATUM_OUT, 0.0))
+        finally:
+            clearance.dimension_label_box = real
