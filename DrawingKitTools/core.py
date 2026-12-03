@@ -1830,6 +1830,9 @@ def set_title_block_scale(page, scale, text=None):
         return False
     if "scale" not in fieldmap.read(tpl):       # whatever the template calls it
         return False
+    from . import titleblock
+    if text is None and titleblock.typed(page, "scale"):
+        return False                            # typed by hand: left as typed
     text = text or scale_text(scale).replace(":", " : ")
     fieldmap.write(tpl, {"scale": text})
     return True
@@ -1897,6 +1900,8 @@ def fill_title_block(page, part=None):
     try:
         from . import titleblock
         changed.update(titleblock.apply_defaults(page))   # saved defaults in empty fields
+        from . import tbsymbols
+        tbsymbols.new_sheet(page)               # the default set's title block symbols
         titleblock.match_tolerance_mode(page)   # size table or X.X values, not both
     except Exception as e:
         App.Console.PrintWarning("DrawingKit title block defaults: %s\n" % e)
@@ -1915,7 +1920,7 @@ def renumber_sheets(doc, force=False):
         if tpl is None or "EditableTexts" not in tpl.PropertiesList:
             continue
         texts = fieldmap.read(tpl)
-        if "sheet_number" in texts:
+        if "sheet_number" in texts and not titleblock.typed(p, "sheet_number"):
             want = titleblock.sheet_text(i + 1, n, titleblock.sheet_of(p, texts))
             if not titleblock.template_style(p) and (texts["sheet_number"] or "").strip().isdigit():
                 want = str(i + 1)       # a template with the count in a field of its own

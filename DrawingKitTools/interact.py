@@ -426,9 +426,27 @@ class DragAnywhere(QtCore.QObject):
             return False
         if PagePicker.active is not None:
             return False
+        if t in (QtCore.QEvent.Wheel, QtCore.QEvent.Resize, QtCore.QEvent.MouseMove):
+            from . import infield
+            if infield.FieldEditor.current is not None:
+                QtCore.QTimer.singleShot(0, infield.follow_view)
+        if t == QtCore.QEvent.MouseButtonPress:
+            from . import infield
+            if infield.FieldEditor.current is not None:
+                infield.close_editor(keep=True)      # a click elsewhere keeps what was typed
         try:
             if t == QtCore.QEvent.MouseButtonDblClick and event.button() == QtCore.Qt.LeftButton:
                 pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+                x, y = to_page(self.gview.mapToScene(pos))
+                name = field_at(self.page, x, y) if _view_under(self.page, x, y) is None                     else None
+                if name:
+                    # a title block field: the full form, on that field
+                    from . import commands, infield
+                    infield.close_editor(keep=True)
+                    self.press, self.dragging, self.field_press = None, False, None
+                    page = self.page
+                    QtCore.QTimer.singleShot(0, lambda: commands.edit_title_block(page, name))
+                    return True
                 table = self._own_table_at(pos)
                 if table is not None:
                     self.press, self.dragging = None, False
@@ -499,10 +517,11 @@ class DragAnywhere(QtCore.QObject):
                 start, name = self.field_press
                 self.field_press = None
                 if (pos - start).manhattanLength() < DRAG_THRESHOLD_PX:
-                    # a title block field: the title block form, cursor in it
-                    from . import commands
-                    page = self.page
-                    QtCore.QTimer.singleShot(0, lambda: commands.edit_title_block(page, name))
+                    # a title block field: type straight into it (a
+                    # double-click on the box opens the full form)
+                    from . import infield
+                    page, gview = self.page, self.gview
+                    QtCore.QTimer.singleShot(0, lambda: infield.open_editor(page, gview, name))
                 return False
             if t == QtCore.QEvent.MouseButtonRelease and self.press is not None:
                 was_dragging = self.dragging

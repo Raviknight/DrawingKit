@@ -2271,10 +2271,7 @@ class ToleranceDialog(QtWidgets.QDialog):
 def layout_key(page):
     """'iso', 'iso_tol', 'ansi' or 'custom:<design>' of a page's title block."""
     from . import titleblock as tb
-    st = tb.page_style(page)
-    if st.startswith("custom:"):
-        return st
-    return "ansi" if tb.is_ansi(page) else ("iso_tol" if tb.has_tolerance_row(page) else "iso")
+    return tb.layout_key(page)
 
 
 class FieldMapDialog(QtWidgets.QDialog):
@@ -2385,8 +2382,11 @@ class TitleBlockDialog(QtWidgets.QDialog):
                 lab.setToolTip("Same on every drawing: saved with your defaults")
             e = QtWidgets.QLineEdit(value)
             e.setMinimumWidth(240)
+            from . import infield
+            infield.add_symbol_menu(e)          # right-click: drawing symbols
             if role in ("scale", "sheet_number"):
-                e.setToolTip("Set by DrawingKit (scale, sheet numbers)")
+                e.setToolTip("Set by DrawingKit (scale, sheet numbers). What you type here "
+                             "stays; clear it to have DrawingKit fill it again.")
             grid.addWidget(lab, row, col)
             grid.addWidget(e, row, col + 1)
             self.edits[key] = e
@@ -2476,17 +2476,14 @@ class TitleBlockDialog(QtWidgets.QDialog):
         comp.addWidget(self.comp_label, 1)
         comp.addWidget(choose)
         lay.addLayout(comp)
+        self._sets_row(lay)
         btns = QtWidgets.QHBoxLayout()
         mine = QtWidgets.QPushButton("Save * as my defaults")
         mine.clicked.connect(self.save_mine)
         company = QtWidgets.QPushButton("Save * to company file...")
         company.clicked.connect(self.save_company)
-        load = QtWidgets.QPushButton("Fill * from defaults")
-        load.setToolTip("Replace the * fields with the saved defaults")
-        load.clicked.connect(self.fill_defaults)
         btns.addWidget(mine)
         btns.addWidget(company)
-        btns.addWidget(load)
         btns.addStretch(1)
         ok = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         ok.accepted.connect(self.accept)
@@ -2577,16 +2574,136 @@ class TitleBlockDialog(QtWidgets.QDialog):
             self.tb.set_company_file(path)
             self._show_company()
 
-    def fill_defaults(self):
-        vals = self.tb.load_defaults()
+    # -- named default sets ----------------------------------------------------
+    def _sets_row(self, lay):
+        tb = self.tb
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Defaults:"))
+        self.set_combo = QtWidgets.QComboBox()
+        self.set_combo.setMinimumWidth(200)
+        self.set_combo.setToolTip("A named set of * values (company, tolerances, finish, "
+                                  "notes...). Choosing one fills the * fields.")
+        row.addWidget(self.set_combo)
+        self.replace_box = QtWidgets.QCheckBox("Replace filled fields")
+        self.replace_box.setToolTip("Off: a set only fills * fields that are empty (or still "
+                                    "the template's sample text)")
+        row.addWidget(self.replace_box)
+        fill = QtWidgets.QPushButton("Fill")
+        fill.setToolTip("Fill the * fields from the chosen set again")
+        fill.clicked.connect(lambda: self.fill_defaults(self.set_combo.currentData()))
+        row.addWidget(fill)
+        for text, tip, fn in (("Save as set...", "Save the * fields (and the title block "
+                               "symbols) as a named set", self.save_set),
+                              ("Rename...", "Rename the chosen set", self.rename_set),
+                              ("Delete", "Delete the chosen set", self.delete_set)):
+            b = QtWidgets.QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.layout_set = QtWidgets.QCheckBox("New sheets with this title block layout start "
+                                              "with this set")
+        lay.addWidget(self.layout_set)
+        self.set_key = tb.page_set(self.page)
+        self._fill_sets(self.set_key)
+        self.set_combo.currentIndexChanged.connect(self._set_chosen)
+
+    def _fill_sets(self, key):
+        tb = self.tb
+        self.set_combo.blockSignals(True)
+        self.set_combo.clear()
+        self.set_combo.addItem("Company file + my defaults", "")
+        for k, (name, _p, where) in sorted(tb.default_sets().items(),
+                                           key=lambda kv: kv[1][0].lower()):
+            self.set_combo.addItem(name + ("  (company)" if where == "company" else ""), k)
+        i = self.set_combo.findData(key or "")
+        self.set_combo.setCurrentIndex(max(0, i))
+        self.set_combo.blockSignals(False)
+        self.layout_set.setChecked(bool(key) and tb.set_for_layout(layout_key(self.page)) == key)
+
+    def _set_chosen(self, _i):
+        key = self.set_combo.currentData() or ""
+        self.set_key = key
+        self.layout_set.setChecked(bool(key) and
+                                   self.tb.set_for_layout(layout_key(self.page)) == key)
+        self.fill_defaults(key)
+
+    def _blank(self, role, text):
+        from . import fieldmap
+        t = (text or "").strip()
+        return t in self.tb._template_defaults(role) | {fieldmap.template_default(self.page, role)}
+
+    def fill_defaults(self, key=None):
+        """The * fields from the defaults (company file, yours, then set
+        ``key``): empty ones, or all with 'Replace filled fields'."""
+        vals = self.tb.load_defaults(set_key=key or "")
+        replace = self.replace_box.isChecked()
         for k in self.tb.SHARED:
             e = self._edit(k)
-            if e is not None and k in vals:
+            if e is not None and k in vals and (replace or self._blank(k, e.text())):
                 e.setText(vals[k])
-        if self.tb.TOL_TABLE in vals:
+        if self.tb.TOL_TABLE in vals and (replace or not self.tol_table):
             self.tol_table = vals[self.tb.TOL_TABLE]
             self.tol_changed = True
             self._show_tol()
+
+    def save_set(self):
+        from . import tbsymbols
+        tb = self.tb
+        cur = self.set_combo.currentData() or ""
+        name, ok = QtWidgets.QInputDialog.getText(self, "Save default set", "Name of the set:",
+                                                  text=tb.set_name(cur) if cur else "")
+        if not ok or not name.strip():
+            return
+        company = False
+        if tb.company_file():
+            ans = QtWidgets.QMessageBox.question(
+                self, "Save default set", "Save it for the whole company (next to the company "
+                "file)?\nNo: only for you.",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            company = ans == QtWidgets.QMessageBox.Yes
+        vals = self.defaults_values()
+        vals[tb.SYMBOLS] = tbsymbols.save_list(self.page)
+        same = [k for k, (n, _p, w) in tb.default_sets().items()
+                if n.strip().lower() == name.strip().lower() and (w == "company") == company]
+        try:
+            key = tb.save_set(name, vals, company=company, key=same[0] if same else None)
+        except (ValueError, OSError) as e:
+            warn(str(e))
+            return
+        self.set_key = key
+        self._fill_sets(key)
+        say("Default set '%s' saved" % name.strip())
+
+    def rename_set(self):
+        key = self.set_combo.currentData() or ""
+        if not key:
+            return
+        name, ok = QtWidgets.QInputDialog.getText(self, "Rename default set", "New name:",
+                                                  text=self.tb.set_name(key))
+        if ok and name.strip():
+            try:
+                self.tb.rename_set(key, name)
+            except (ValueError, OSError) as e:
+                warn(str(e))
+            self._fill_sets(key)
+
+    def delete_set(self):
+        key = self.set_combo.currentData() or ""
+        if not key:
+            return
+        ans = QtWidgets.QMessageBox.question(
+            self, "Delete default set", "Delete the set '%s'? Its file is removed; "
+            "drawings that used it keep what they have." % self.tb.set_name(key))
+        if ans != QtWidgets.QMessageBox.Yes:
+            return
+        try:
+            self.tb.delete_set(key)
+        except OSError as e:
+            warn(str(e))
+        self.set_key = ""
+        self._fill_sets("")
 
 
 class DesignTitleBlock:
@@ -2625,13 +2742,53 @@ class DesignTitleBlock:
         redraw_template(page)
 
 
+class TitleBlockSymbol:
+    def GetResources(self):
+        return {"Pixmap": icon("DrawingKit_TitleBlockSymbol.svg"),
+                "MenuText": "Title block symbol",
+                "ToolTip": "A surface texture symbol (√ with its Ra value, process, lay and "
+                           "method) in the title block, on any title block, for the general "
+                           "finish: pick it, then click where it goes. Saved with a default "
+                           "set (Title block form). Double-click it to change it."}
+
+    def IsActive(self):
+        return App.ActiveDocument is not None and bool(pages(App.ActiveDocument))
+
+    def Activated(self):
+        from . import tbsymbols
+        page = target_page()
+        if page is None:
+            warn("Open the page first.")
+            return
+        dlg = SurfaceDialog()
+        if not dlg.run():
+            return
+        c = dlg.choice()
+        show_page(page)
+        Gui.updateGui()
+        doc = page.Document
+
+        def preview(pt):
+            return [("line", [(pt[0] - 3, pt[1] + 5), (pt[0], pt[1]), (pt[0] + 6, pt[1] + 10)])]
+
+        def done(pt):
+            sym = run_in_transaction(doc, "DrawingKit title block symbol",
+                                     lambda: tbsymbols.add_surface(page, pt[0], pt[1], c))
+            doc.recompute()
+            say("%s placed in the title block; drag it to move it" % sym.Label)
+
+        _one_click(page, "Click where the symbol's point goes in the title block.", preview, done)
+
+
 class EditTitleBlock:
     def GetResources(self):
         return {"Pixmap": icon("DrawingKit_EditTitleBlock.svg"),
                 "MenuText": "Title block...",
                 "ToolTip": "Edit every title block field in one form. Save company name, "
                            "tolerances (X.X / X.XX / X.XXX, angles), finish and the like as "
-                           "your defaults or to a company file the whole team uses."}
+                           "your defaults, as named default sets, or to a company file the "
+                           "whole team uses. On the sheet: click a field to type straight "
+                           "into it, double-click it for this form."}
 
     def IsActive(self):
         return App.ActiveDocument is not None and bool(pages(App.ActiveDocument))
@@ -2668,8 +2825,19 @@ def edit_title_block(page, focus=None):
         cur = layout_key(page)
         tol = (dlg.tol_table, dlg.units()) if dlg.tol_changed else None
 
+        set_key, for_layout = dlg.set_key, dlg.layout_set.isChecked()
+
         def work():
-            changed = tb.set_fields(page, vals)
+            changed = tb.write_by_hand(page, vals)
+            if set_key != tb.page_set(page):
+                tb.set_page_set(page, set_key)
+                from . import tbsymbols
+                tbsymbols.apply_set(page, set_key)    # the set's title block symbols
+            lk = layout_key(page)
+            if for_layout:
+                tb.set_set_for_layout(lk, set_key)
+            elif set_key and tb.set_for_layout(lk) == set_key:
+                tb.set_set_for_layout(lk, "")
             if tol is not None:
                 if tb.block_tolerance_rows(page):
                     tb.fill_block_tolerances(page, tol[0])   # rows in the title block
@@ -4465,6 +4633,7 @@ COMMANDS = [
     ("DrawingKit_FillTitleBlock", FillTitleBlock()),
     ("DrawingKit_EditTitleBlock", EditTitleBlock()),
     ("DrawingKit_DesignTitleBlock", DesignTitleBlock()),
+    ("DrawingKit_TitleBlockSymbol", TitleBlockSymbol()),
     ("DrawingKit_Revision", AddRevision()),
     ("DrawingKit_FitToPage", FitToPage()),
     ("DrawingKit_ScaleUp", ScaleStep(+1)),
@@ -4541,6 +4710,7 @@ COMMAND_GROUPS = [
     ("DrawingKit tables", ["DrawingKit_PartsList", "DrawingKit_Balloon",
                            "DrawingKit_HoleTable", "DrawingKit_Table", "DrawingKit_FillTitleBlock",
                            "DrawingKit_EditTitleBlock", "DrawingKit_DesignTitleBlock",
+                           "DrawingKit_TitleBlockSymbol",
                            "DrawingKit_Revision", "DrawingKit_Export"]),
 ]
 

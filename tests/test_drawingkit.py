@@ -3373,6 +3373,103 @@ class TestTitleBlockDefaults(DocTest):
         shutil.rmtree(self.tmp, ignore_errors=True)
         super().tearDown()
 
+    def test_typed_scale_and_sheet_stay_until_cleared(self):
+        from DrawingKitTools import fieldmap
+        page = core.create_page(self.doc, "A3", "Landscape")
+        sc = fieldmap.field_for(page, "scale")
+        sh = fieldmap.field_for(page, "sheet_number")
+        self.tb.write_by_hand(page, {sc: "AS SHOWN", sh: "SHEET A"})
+        self.assertTrue(self.tb.typed(page, "scale"))
+        core.set_title_block_scale(page, 0.5)
+        core.renumber_sheets(self.doc, force=True)
+        texts = dict(page.Template.EditableTexts)
+        self.assertEqual((texts[sc], texts[sh]), ("AS SHOWN", "SHEET A"))
+        core.set_title_block_scale(page, 0.5, "NTS")       # asked for in so many words
+        self.assertEqual(dict(page.Template.EditableTexts)[sc], "NTS")
+        self.tb.write_by_hand(page, {sc: "", sh: ""})      # cleared: DrawingKit's again
+        self.assertFalse(self.tb.typed(page, "scale"))
+        texts = dict(page.Template.EditableTexts)
+        self.assertNotEqual(texts[sh], "")
+        core.set_title_block_scale(page, 0.5)
+        self.assertIn("2", dict(page.Template.EditableTexts)[sc])
+
+    def test_default_sets(self):
+        from DrawingKitTools import templates
+        saved = self.tb.user_sets_dir
+        self.tb.user_sets_dir = lambda: os.path.join(self.tmp, "sets")
+        lay_pref = self.tb.set_for_layout, self.tb.set_set_for_layout
+        prefs = {}
+        self.tb.set_for_layout = lambda lk: prefs.get(lk, "")
+        self.tb.set_set_for_layout = lambda lk, k: prefs.__setitem__(lk, k)
+        try:
+            self.tb.write_file(self.company, {"legal_owner_1": "ACME"})
+            key = self.tb.save_set("Inch - Customer A", {"finish": "63 µin", "units": "INCHES",
+                                                         "title": "not shared"})
+            k2 = self.tb.save_set("Metric shop", {"finish": "Ra 1.6"}, company=True)
+            sets = self.tb.default_sets()
+            self.assertEqual(sets[key][0], "Inch - Customer A")
+            self.assertEqual(sets[k2][2], "company")
+            vals = self.tb.load_defaults(set_key=key)
+            self.assertEqual((vals["legal_owner_1"], vals["finish"]), ("ACME", "63 µin"))
+            self.assertNotIn("title", vals)
+            # a layout's set: new sheets of it start with it
+            page = core.create_page(self.doc, "A3", "Landscape")
+            self.tb.set_set_for_layout(self.tb.layout_key(page), key)
+            page2 = core.create_page(self.doc, "A3", "Landscape")
+            self.assertEqual(self.tb.page_set(page2), key)
+            self.assertEqual(self.tb.load_defaults(page=page2)["finish"], "63 µin")
+            # chosen for one sheet: that sheet keeps it
+            self.tb.set_page_set(page, k2)
+            self.assertEqual(self.tb.load_defaults(page=page)["finish"], "Ra 1.6")
+            self.assertTrue(self.tb.rename_set(key, "Inch - Customer B"))
+            self.assertEqual(self.tb.set_name(key), "Inch - Customer B")
+            self.assertTrue(self.tb.delete_set(key))
+            self.assertNotIn(key, self.tb.default_sets())
+            self.assertIsNotNone(templates)
+        finally:
+            self.tb.user_sets_dir = saved
+            self.tb.set_for_layout, self.tb.set_set_for_layout = lay_pref
+
+    def test_title_block_symbol_saved_with_a_set(self):
+        from DrawingKitTools import tbsymbols, sheetcheck, annot
+        saved = self.tb.user_sets_dir
+        self.tb.user_sets_dir = lambda: os.path.join(self.tmp, "sets")
+        try:
+            page = core.create_page(self.doc, "A3", "Landscape")
+            box = tbsymbols.title_box(page)
+            self.assertIsNotNone(box)
+            sym = tbsymbols.add_surface(page, box[2] - 20, box[1] + 5,
+                                        {"process": "remove", "ra": "1.6", "lay": "",
+                                         "method": "GROUND", "all_around": False})
+            self.doc.recompute()
+            self.assertEqual(tbsymbols.symbols(page), [sym])
+            self.assertFalse([w for o, w in sheetcheck.problems(page) if o is sym])
+            items = tbsymbols.save_list(page)
+            self.assertEqual(len(items), 1)
+            self.assertAlmostEqual(items[0]["dx"], -20.0, places=2)
+            self.assertEqual(items[0]["params"]["ra"], "1.6")
+            key = self.tb.save_set("Ground", {"finish": "Ra 1.6", self.tb.SYMBOLS: items})
+            page2 = core.create_page(self.doc, "A3", "Landscape")
+            self.assertEqual(tbsymbols.symbols(page2), [])
+            self.tb.set_page_set(page2, key)
+            made = tbsymbols.apply_set(page2, key)
+            self.assertEqual(len(made), 1)
+            a = getattr(made[0], annot.ANCHOR)
+            b2 = tbsymbols.title_box(page2)
+            self.assertAlmostEqual(a.x, b2[2] - 20, places=2)
+            self.assertAlmostEqual(a.y, b2[1] + 5, places=2)
+        finally:
+            self.tb.user_sets_dir = saved
+
+    def test_field_sizes_from_the_template(self):
+        from DrawingKitTools import fieldmap
+        page = core.create_page(self.doc, "A3", "Landscape")
+        info = {n: (s, a) for n, _x, _y, s, a in fieldmap.svg_field_info(fieldmap._svg(page.Template))}
+        self.assertIn("title", info)
+        for n, (size, anchor) in info.items():
+            self.assertTrue(1.0 <= size <= 12.0, (n, size))
+            self.assertIn(anchor, ("start", "middle", "end"))
+
     def test_template_with_tolerance_row(self):
         from DrawingKitTools import templates
         path = templates.template_path("A3", "Landscape", True, self.tmp, tol_row=True)

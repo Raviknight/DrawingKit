@@ -138,6 +138,11 @@ def problems(page):
         kind = getattr(sym, annot.KIND, "")
         if not kind:
             continue
+        try:
+            if annot._params(sym).get("in_block"):
+                continue                     # a symbol placed in the title block
+        except Exception:
+            pass
         if kind in TABLES:
             try:                             # the table itself, not its SVG's margins
                 from . import tables

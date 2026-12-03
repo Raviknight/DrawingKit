@@ -205,6 +205,77 @@ def svg_fields(svg):
     return fields, fixed
 
 
+def _style_of(el, inherited):
+    """(font size, text-anchor) of an SVG element, from its attributes and
+    style, else as inherited."""
+    size, anchor = inherited
+    style = {}
+    for part in (el.get("style") or "").split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            style[k.strip()] = v.strip()
+    fs = el.get("font-size") or style.get("font-size")
+    if fs:
+        m = re.match(r"\s*([0-9.]+)", fs)
+        if m:
+            try:
+                size = float(m.group(1))
+            except ValueError:
+                pass
+    anchor = el.get("text-anchor") or style.get("text-anchor") or anchor
+    return size, anchor
+
+
+def svg_field_info(svg):
+    """[(name, x, y, font size, anchor)] of the editable fields: SVG units,
+    y down, transforms applied (the size scaled with them); anchor is
+    'start', 'middle' or 'end'."""
+    from .realtext import compose, parse_transform, _local
+    try:
+        root = ET.fromstring(svg.encode("utf-8") if isinstance(svg, str) else svg)
+    except ET.ParseError:
+        return []
+    out = []
+
+    def walk(el, m, st):
+        tag = _local(el.tag)
+        if tag in ("defs", "symbol", "metadata", "title", "desc", "clipPath", "mask"):
+            return
+        try:
+            m = compose(m, parse_transform(el.get("transform")))
+        except ValueError:
+            pass
+        st = _style_of(el, st)
+        if tag == "text":
+            name = None
+            for k, v in el.attrib.items():
+                if k.endswith("editable"):
+                    name = v
+            if not name:
+                return
+            x, y = el.get("x"), el.get("y")
+            size, anchor = st
+            for ch in el:
+                if _local(ch.tag) == "tspan":
+                    size, anchor = _style_of(ch, (size, anchor))
+                    if x is None and ch.get("x") is not None:
+                        x, y = ch.get("x"), ch.get("y")
+                    break
+            try:
+                px, py = float(str(x or 0).split()[0]), float(str(y or 0).split()[0])
+            except ValueError:
+                return
+            a, b, c, d, e, f = m
+            k = math.sqrt(abs(a * d - b * c)) or 1.0
+            out.append((name, a * px + c * py + e, b * px + d * py + f, size * k,
+                        anchor if anchor in ("start", "middle", "end") else "start"))
+            return
+        for ch in el:
+            walk(ch, m, st)
+    walk(root, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), (3.5, "start"))
+    return out
+
+
 def svg_defaults(svg):
     """{field name: the text the template file puts in it} (placeholders
     such as 'PART TITLE' that count as empty)."""

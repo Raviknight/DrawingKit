@@ -210,11 +210,16 @@ def write_file(path, values):
     return path
 
 
-def load_defaults(asme=None):
-    """Built-in, then company file, then your own saved values."""
+def load_defaults(asme=None, page=None, set_key=None):
+    """Built-in, then company file, then your own saved values, then the
+    default set (``set_key``, else the one ``page`` uses), if any."""
     vals = builtin_defaults(asme)
     for path in (company_file(), user_file()):
         vals.update({k: v for k, v in read_file(path).items()})
+    if set_key is None and page is not None:
+        set_key = page_set(page)
+    if set_key:
+        vals.update({k: v for k, v in read_set(set_key).items() if k != SYMBOLS})
     return vals
 
 
@@ -268,7 +273,7 @@ def units_label(vals):
 def apply_tolerance_table(page, values=None):
     """New sheets: put in the saved general tolerance table, if any."""
     from . import tables
-    vals = load_defaults() if values is None else values
+    vals = load_defaults(page=page) if values is None else values
     data = vals.get(TOL_TABLE)
     if block_tolerance_rows(page):
         # the title block has its own rows: no table on the sheet
@@ -298,7 +303,7 @@ def apply_defaults(page, values=None, only_blank=True):
     if tpl is None or "EditableTexts" not in tpl.PropertiesList:
         return {}
     from . import fieldmap
-    vals = load_defaults() if values is None else values
+    vals = load_defaults(page=page) if values is None else values
     texts = fieldmap.read(tpl)          # by role, whatever the template calls them
     changed = {}
     for k in SHARED:
@@ -539,3 +544,214 @@ def refresh_design(key):
 def set_tolerance_row(page, on):
     """ISO block with or without the tolerance row (see set_template_variant)."""
     return set_template_variant(page, tol_row=on, style_="iso")
+
+
+def layout_key(page):
+    """'iso', 'iso_tol', 'ansi' or 'custom:<design>' of a page's title block."""
+    st = page_style(page)
+    if st.startswith("custom:"):
+        return st
+    return "ansi" if is_ansi(page) else ("iso_tol" if has_tolerance_row(page) else "iso")
+
+
+# ---------------------------------------------------------------------------
+# Fields typed by hand: DrawingKit stops filling them
+# ---------------------------------------------------------------------------
+TYPED = "DrawingKitTyped"          # on the template: roles typed by hand
+AUTO = ("scale", "sheet_number")   # fields DrawingKit keeps up to date itself
+
+
+def typed(page, role):
+    """True if ``role`` (e.g. 'scale') was typed by hand on this sheet, so
+    DrawingKit leaves it as typed."""
+    tpl = page.Template if hasattr(page, "Template") else page
+    return tpl is not None and role in list(getattr(tpl, TYPED, []) or [])
+
+
+def set_typed(page, role, on=True):
+    tpl = page.Template
+    cur = list(getattr(tpl, TYPED, []) or [])
+    if on == (role in cur):
+        return
+    if TYPED not in tpl.PropertiesList:
+        tpl.addProperty("App::PropertyStringList", TYPED, "DrawingKit",
+                        "Title block fields typed by hand: DrawingKit leaves them as typed")
+        tpl.setEditorMode(TYPED, 2)
+    setattr(tpl, TYPED, [r for r in cur if r != role] + ([role] if on else []))
+
+
+def refill_auto(page, role):
+    """Put DrawingKit's own value back in an automatic field."""
+    from . import core
+    if role == "scale":
+        try:
+            core.set_title_block_scale(page, core.view_scale(core.page_content(page)[0]))
+        except Exception:
+            pass
+    elif role == "sheet_number":
+        core.renumber_sheets(page.Document, force=True)
+
+
+def write_by_hand(page, values):
+    """Write fields as typed (keyed by the template's own names). A typed
+    scale or sheet number stays as typed; cleared, DrawingKit fills it again.
+    Returns {name: value} changed."""
+    from . import fieldmap
+    texts = dict(page.Template.EditableTexts)
+    role = fieldmap.role_of(page)
+    changed = {k: v for k, v in values.items() if k in texts and texts[k] != v}
+    if changed:
+        texts.update(changed)
+        page.Template.EditableTexts = texts
+    for k, v in changed.items():
+        r = role.get(k, k)
+        if r in AUTO:
+            set_typed(page, r, bool(v.strip()))
+            if not v.strip():
+                refill_auto(page, r)
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# Named default sets ('Metric shop', 'Inch - Customer A'...)
+# ---------------------------------------------------------------------------
+SET_FOR_PREF = "TitleBlockDefaultSetFor_"  # + layout: the set new sheets of it start with
+PAGE_SET = "DrawingKitDefaultSet"          # on the template: the set this sheet uses
+SYMBOLS = "title_block_symbols"            # in a set: drawn symbols in the block
+
+
+def user_sets_dir():
+    return os.path.join(App.getUserAppDataDir(), "DrawingKit", "DefaultSets")
+
+
+def company_sets_dir():
+    """'DefaultSets' next to the company defaults file, if one is set."""
+    f = company_file()
+    return os.path.join(os.path.dirname(os.path.abspath(f)), "DefaultSets") if f else ""
+
+
+def _slug(name):
+    import re
+    s = re.sub(r"[^A-Za-z0-9]+", "_", name.strip()).strip("_").lower()
+    return s or "set"
+
+
+def default_sets():
+    """{key: (name, path, 'mine'|'company')}: the company's sets under
+    'company:<slug>', yours under '<slug>'."""
+    out = {}
+    for where, folder in (("company", company_sets_dir()), ("mine", user_sets_dir())):
+        if not folder or not os.path.isdir(folder):
+            continue
+        for fn in sorted(os.listdir(folder)):
+            if not fn.lower().endswith(".json"):
+                continue
+            path = os.path.join(folder, fn)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+                name = str(data.get("name") or fn[:-5])
+            except (OSError, ValueError, AttributeError):
+                continue
+            key = ("company:" if where == "company" else "") + fn[:-5]
+            out[key] = (name, path, where)
+    return out
+
+
+def set_name(key):
+    hit = default_sets().get(key or "")
+    return hit[0] if hit else ""
+
+
+def read_set(key):
+    """{field: value} of a default set ({} if there is none by that key),
+    with its drawn title block symbols under SYMBOLS."""
+    hit = default_sets().get(key or "")
+    if not hit:
+        return {}
+    vals = read_file(hit[1])
+    try:
+        with open(hit[1], encoding="utf-8") as f:
+            syms = json.load(f).get(SYMBOLS)
+        if isinstance(syms, list):
+            vals[SYMBOLS] = syms
+    except (OSError, ValueError, AttributeError):
+        pass
+    return vals
+
+
+def _rewrite(path, **extra):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    data.update(extra)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def save_set(name, values, company=False, key=None):
+    """Save ``values`` as the default set ``name`` (over the set ``key``
+    if given). Returns the set's key."""
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("A default set needs a name")
+    folder = company_sets_dir() if company else user_sets_dir()
+    if not folder:
+        raise ValueError("Set a company defaults file first: company default sets are "
+                         "kept next to it")
+    slug = key.split(":", 1)[-1] if key else _slug(name)
+    path = os.path.join(folder, slug + ".json")
+    write_file(path, values)
+    extra = {"name": name}
+    if values.get(SYMBOLS):
+        extra[SYMBOLS] = values[SYMBOLS]
+    _rewrite(path, **extra)
+    return ("company:" if company else "") + slug
+
+
+def rename_set(key, name):
+    hit = default_sets().get(key)
+    if not hit or not (name or "").strip():
+        return False
+    _rewrite(hit[1], name=name.strip())
+    return True
+
+
+def delete_set(key):
+    hit = default_sets().get(key)
+    if not hit:
+        return False
+    os.remove(hit[1])
+    return True
+
+
+def set_for_layout(layout):
+    """The default set new sheets with this title block layout start with ('' none)."""
+    try:
+        return App.ParamGet(PREFS).GetString(SET_FOR_PREF + _slug(layout), "") or ""
+    except Exception:
+        return ""
+
+
+def set_set_for_layout(layout, key):
+    App.ParamGet(PREFS).SetString(SET_FOR_PREF + _slug(layout), key or "")
+
+
+def page_set(page):
+    """The default set a sheet uses: the one chosen for it, else its layout's."""
+    tpl = page.Template
+    if tpl is not None and PAGE_SET in tpl.PropertiesList:
+        return getattr(tpl, PAGE_SET) or ""
+    try:
+        return set_for_layout(layout_key(page))
+    except Exception:
+        return ""
+
+
+def set_page_set(page, key):
+    tpl = page.Template
+    if PAGE_SET not in tpl.PropertiesList:
+        tpl.addProperty("App::PropertyString", PAGE_SET, "DrawingKit",
+                        "The title block default set this sheet uses")
+        tpl.setEditorMode(PAGE_SET, 2)
+    setattr(tpl, PAGE_SET, key or "")
