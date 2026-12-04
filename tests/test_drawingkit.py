@@ -3470,6 +3470,32 @@ class TestTitleBlockDefaults(DocTest):
             self.assertTrue(1.0 <= size <= 12.0, (n, size))
             self.assertIn(anchor, ("start", "middle", "end"))
 
+    def test_tab_order_reads_the_title_block(self):
+        from DrawingKitTools import fieldmap
+        page = core.create_page(self.doc, "A3", "Landscape")
+        svg = fieldmap._svg(page.Template)
+        H = core.page_size(page)[1]
+        spots = [(n, x, H - y, s) for n, x, y, s, _a in fieldmap.svg_field_info(svg)
+                 if not n.startswith("tolsize_")]
+        lines = [(x, H - b, H - a) for x, a, b in fieldmap.svg_vertical_lines(svg)]
+        order = fieldmap.reading_order(spots, lines)
+        self.assertEqual(sorted(order), sorted(n for n, *_ in spots))
+        # the tolerance block on the left first, then the block on the right
+        # row by row: owner, scale, title, material...
+        right = order[order.index("legal_owner_1"):]
+        self.assertTrue(all(o in right for o in ("title", "drawing_number", "sheet_number")))
+        self.assertLess(right.index("legal_owner_1"), right.index("title"))
+        self.assertLess(right.index("title"), right.index("part_material"))
+        self.assertLess(right.index("part_material"), right.index("drawing_number"))
+        self.assertNotIn("units", right)
+        # only a line running right down past every text splits
+        self.assertEqual(fieldmap.reading_order(
+            [("a", 0, 10, 3), ("b", 20, 10, 3), ("c", 0, 0, 3), ("d", 20, 0, 3)],
+            [(10, -2, 6), (10, 6, 15)]), ["a", "b", "c", "d"])
+        self.assertEqual(fieldmap.reading_order(
+            [("a", 0, 10, 3), ("b", 20, 10, 3), ("c", 0, 0, 3), ("d", 20, 0, 3)],
+            [(10, -2, 15)]), ["a", "c", "b", "d"])
+
     def test_template_with_tolerance_row(self):
         from DrawingKitTools import templates
         path = templates.template_path("A3", "Landscape", True, self.tmp, tol_row=True)

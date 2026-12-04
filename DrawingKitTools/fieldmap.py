@@ -206,9 +206,9 @@ def svg_fields(svg):
 
 
 def _style_of(el, inherited):
-    """(font size, text-anchor) of an SVG element, from its attributes and
-    style, else as inherited."""
-    size, anchor = inherited
+    """(font size, text-anchor, bold) of an SVG element, from its attributes
+    and style, else as inherited."""
+    size, anchor, bold = inherited
     style = {}
     for part in (el.get("style") or "").split(";"):
         if ":" in part:
@@ -223,13 +223,135 @@ def _style_of(el, inherited):
             except ValueError:
                 pass
     anchor = el.get("text-anchor") or style.get("text-anchor") or anchor
-    return size, anchor
+    w = (el.get("font-weight") or style.get("font-weight") or "").strip().lower()
+    if w:
+        bold = w in ("bold", "bolder") or (w.isdigit() and int(w) >= 600)
+    return size, anchor, bold
 
 
-def svg_field_info(svg):
+def svg_vertical_lines(svg, tol=0.05):
+    """[(x, y0, y1)] of the template's upright lines (SVG units, y down,
+    transforms applied), pieces in line with each other joined: a divider
+    drawn one row at a time comes out as one line."""
+    from .realtext import compose, parse_transform, _local
+    try:
+        root = ET.fromstring(svg.encode("utf-8") if isinstance(svg, str) else svg)
+    except ET.ParseError:
+        return []
+    segs = []
+
+    def add(m, p, q):
+        a, b, c, d, e, f = m
+        x0, y0 = a * p[0] + c * p[1] + e, b * p[0] + d * p[1] + f
+        x1, y1 = a * q[0] + c * q[1] + e, b * q[0] + d * q[1] + f
+        if abs(x0 - x1) <= tol and abs(y1 - y0) > tol:
+            segs.append(((x0 + x1) / 2.0, min(y0, y1), max(y0, y1)))
+
+    def path(m, d):
+        toks = re.findall(r"[MmLlHhVvZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", d or "")
+        cur = start = (0.0, 0.0)
+        cmd, i = "M", 0
+        while i < len(toks):
+            t = toks[i]
+            if t.isalpha():
+                cmd = t
+                i += 1
+                if cmd in "Zz":
+                    add(m, cur, start)
+                    cur = start
+                continue
+            try:
+                if cmd in "MmLl":
+                    x, y = float(toks[i]), float(toks[i + 1])
+                    i += 2
+                    nxt = (cur[0] + x, cur[1] + y) if cmd.islower() else (x, y)
+                    if cmd in "Mm":
+                        start = nxt
+                        cmd = "l" if cmd == "m" else "L"   # further pairs draw lines
+                    else:
+                        add(m, cur, nxt)
+                    cur = nxt
+                elif cmd in "Hh":
+                    x = float(toks[i]); i += 1
+                    cur = (cur[0] + x if cmd == "h" else x, cur[1])
+                elif cmd in "Vv":
+                    y = float(toks[i]); i += 1
+                    nxt = (cur[0], cur[1] + y if cmd == "v" else y)
+                    add(m, cur, nxt)
+                    cur = nxt
+                else:
+                    i += 1
+            except (IndexError, ValueError):
+                break
+
+    def num(el, k):
+        try:
+            return float(re.match(r"\s*([-+]?[0-9.eE]+)", el.get(k) or "0").group(1))
+        except (AttributeError, ValueError):
+            return 0.0
+
+    def walk(el, m):
+        tag = _local(el.tag)
+        if tag in ("defs", "symbol", "metadata", "title", "desc", "clipPath", "mask", "text"):
+            return
+        try:
+            m = compose(m, parse_transform(el.get("transform")))
+        except ValueError:
+            pass
+        if tag == "path":
+            path(m, el.get("d"))
+        elif tag == "line":
+            add(m, (num(el, "x1"), num(el, "y1")), (num(el, "x2"), num(el, "y2")))
+        elif tag == "rect":
+            x, y, w, h = num(el, "x"), num(el, "y"), num(el, "width"), num(el, "height")
+            add(m, (x, y), (x, y + h))
+            add(m, (x + w, y), (x + w, y + h))
+        for ch in el:
+            walk(ch, m)
+    walk(root, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+    # join pieces on the same x that meet or overlap
+    out = []
+    for x, y0, y1 in sorted(segs):
+        if out and abs(out[-1][0] - x) <= tol and y0 <= out[-1][2] + tol:
+            out[-1] = (out[-1][0], out[-1][1], max(out[-1][2], y1))
+        else:
+            out.append((x, y0, y1))
+    return out
+
+
+def reading_order(spots, lines, row_gap=3.0):
+    """Names of ``spots`` [(name, x, y, size)] (y up, y the baseline) in
+    reading order: split at an upright line [(x, y0, y1)] that runs past
+    every spot's text with spots on both sides, left part first (each
+    split again the same way), then row by row from the top (baselines
+    within ``row_gap``), left to right in a row."""
+    if not spots:
+        return []
+    lo = min(y for _n, _x, y, _s in spots) - 0.5
+    hi = max(y + s for _n, _x, y, s in spots) + 0.5
+    for x, y0, y1 in sorted(lines):
+        if y0 <= lo and y1 >= hi:
+            left = [p for p in spots if p[1] < x]
+            right = [p for p in spots if p[1] >= x]
+            if left and right:
+                return reading_order(left, lines, row_gap) + reading_order(right, lines, row_gap)
+    rows = []
+    for p in sorted(spots, key=lambda p: -p[2]):
+        if rows and abs(rows[-1][0][2] - p[2]) <= row_gap:
+            rows[-1].append(p)
+        else:
+            rows.append([p])
+    out = []
+    for r in rows:
+        out += [p[0] for p in sorted(r, key=lambda p: p[1])]
+    return out
+
+
+def svg_field_info(svg, bold=False):
     """[(name, x, y, font size, anchor)] of the editable fields: SVG units,
     y down, transforms applied (the size scaled with them); anchor is
-    'start', 'middle' or 'end'."""
+    'start', 'middle' or 'end'. With ``bold``, each also says whether the
+    field is bold."""
     from .realtext import compose, parse_transform, _local
     try:
         root = ET.fromstring(svg.encode("utf-8") if isinstance(svg, str) else svg)
@@ -254,10 +376,10 @@ def svg_field_info(svg):
             if not name:
                 return
             x, y = el.get("x"), el.get("y")
-            size, anchor = st
+            size, anchor, heavy = st
             for ch in el:
                 if _local(ch.tag) == "tspan":
-                    size, anchor = _style_of(ch, (size, anchor))
+                    size, anchor, heavy = _style_of(ch, (size, anchor, heavy))
                     if x is None and ch.get("x") is not None:
                         x, y = ch.get("x"), ch.get("y")
                     break
@@ -267,12 +389,13 @@ def svg_field_info(svg):
                 return
             a, b, c, d, e, f = m
             k = math.sqrt(abs(a * d - b * c)) or 1.0
-            out.append((name, a * px + c * py + e, b * px + d * py + f, size * k,
-                        anchor if anchor in ("start", "middle", "end") else "start"))
+            row = (name, a * px + c * py + e, b * px + d * py + f, size * k,
+                   anchor if anchor in ("start", "middle", "end") else "start")
+            out.append(row + (heavy,) if bold else row)
             return
         for ch in el:
             walk(ch, m, st)
-    walk(root, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), (3.5, "start"))
+    walk(root, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), (3.5, "start", False))
     return out
 
 

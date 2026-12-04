@@ -61,9 +61,11 @@ def add_symbol_menu(edit):
 _INFO = {}
 
 
-def field_info(page):
-    """{field name: (x, y, font size, anchor)}: page mm (y up) of each
-    field's text start (baseline), its size in mm and its alignment."""
+def _sheet(page):
+    """({field name: (x, y, font size, anchor, bold)}, [(x, y0, y1)]):
+    page mm (y up) of each field's text start (baseline), its size in mm,
+    its alignment and whether it is bold; and the title block's upright
+    lines."""
     from . import core, fieldmap, textlayer
     tpl = page.Template
     path = getattr(tpl, "Template", "") or ""
@@ -78,18 +80,31 @@ def field_info(page):
         (x0, y0, vw, vh), _w, _h = vb
         kx, ky = W / vw if vw else 1.0, H / vh if vh else 1.0
     out = {}
-    for n, x, y, size, anchor in (fieldmap.svg_field_info(svg) if svg else []):
-        out[n] = ((x - x0) * kx, H - (y - y0) * ky, size * ky, anchor)
-    _INFO[path] = out
-    return out
+    for n, x, y, size, anchor, bold in (fieldmap.svg_field_info(svg, bold=True) if svg else []):
+        out[n] = ((x - x0) * kx, H - (y - y0) * ky, size * ky, anchor, bold)
+    lines = [((x - x0) * kx, H - (b - y0) * ky, H - (a - y0) * ky)
+             for x, a, b in (fieldmap.svg_vertical_lines(svg) if svg else [])]
+    _INFO[path] = (out, lines)
+    return _INFO[path]
+
+
+def field_info(page):
+    """{field name: (x, y, font size, anchor, bold)}: page mm (y up) of
+    each field's text start (baseline), its size in mm, its alignment and
+    whether it is bold."""
+    return _sheet(page)[0]
 
 
 def field_order(page):
-    """The fields in the order Tab goes through them (the form's order)."""
-    from . import titleblock
-    info = field_info(page)
-    return [k for k, _l, _v in titleblock.fields(page) if k in info
-            and not k.startswith("tolsize_")]
+    """The fields in the order Tab goes through them, as the title block
+    reads: split at the lines running right down it (the tolerance block
+    beside the title, say), each part row by row from the top, left to
+    right."""
+    from . import fieldmap
+    info, lines = _sheet(page)
+    spots = [(k, x, y, size) for k, (x, y, size, _a, _b) in info.items()
+             if not k.startswith("tolsize_")]      # edited with Tolerances by size
+    return fieldmap.reading_order(spots, lines)
 
 
 # ---------------------------------------------------------------------------
@@ -169,11 +184,12 @@ class FieldEditor(QtWidgets.QLineEdit):
         info = field_info(self.page).get(self.name)
         if info is None:
             return
-        fx, fy, size, anchor = info
+        fx, fy, size, anchor, bold = info
         zoom = abs(self.gview.transform().m11()) or 1.0
         px = max(7.0, size * interact.rez() * zoom)
         f = QtGui.QFont(self.font())
         f.setPixelSize(int(round(px)))
+        f.setBold(bool(bold))
         self.setFont(f)
         fm = QtGui.QFontMetrics(f)
         adv = fm.horizontalAdvance if hasattr(fm, "horizontalAdvance") else fm.width
