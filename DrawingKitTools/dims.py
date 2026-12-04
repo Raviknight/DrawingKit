@@ -25,8 +25,8 @@ def _limits(dim, nominal, upper, lower, dp, after=""):
     ('AF', 'p6') goes on the upper line: TechDraw writes nothing after the
     stacked limits."""
     unit = "°" if _is_angle(dim) else ""
-    return ("%.*f%s%s" % (dp, nominal + float(upper), unit, after),
-            "%.*f%s" % (dp, nominal - float(lower), unit))
+    return (tidy("%.*f" % (dp, nominal + float(upper))) + unit + after,
+            tidy("%.*f" % (dp, nominal - float(lower))) + unit)
 
 
 def shown_value(dim):
@@ -89,14 +89,15 @@ def is_limits(dim):
 
 
 def set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, lower=0.0,
-                  basic=False, reference=False, nominal=None):
+                  basic=False, reference=False, nominal=None, letter=None):
     """Write the settings into the dimension (see _set_dimension). A
     dimension drawn with its text on a reference line keeps its dimension
     line where it was: the line sits at the end of that reference line,
     so a wider text would otherwise move it onto the next feature."""
     from . import standards
     line = _referencing_line_x(dim)
-    _set_dimension(dim, before, after, decimals, tol, upper, lower, basic, reference, nominal)
+    _set_dimension(dim, before, after, decimals, tol, upper, lower, basic, reference, nominal,
+                   letter)
     try:
         if line is not None and _referencing_line_x(dim) is not None:
             standards._keep_line(dim, line)
@@ -117,7 +118,7 @@ def _referencing_line_x(dim):
 
 
 def _set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, lower=0.0,
-                   basic=False, reference=False, nominal=None):
+                   basic=False, reference=False, nominal=None, letter=None):
     """Write the settings into the dimension. A basic dimension has no
     tolerance (it is the theoretically exact value), so ``basic`` wins.
     ``tol='limits'`` writes the largest and smallest size (from the
@@ -159,7 +160,7 @@ def _set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, 
         dim.FormatSpecUnderTolerance = lo
         return dim
     _set_nominal(dim, None)
-    num = "%%.%df" % int(decimals)
+    num = "%%.%d%s" % (int(decimals), _letter(letter or "f"))
     if reference:
         num = "(" + num + ")"
     dim.Arbitrary = False
@@ -182,16 +183,16 @@ def _set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, 
         dim.OverTolerance = u
         dim.UnderTolerance = -u
         dim.ArbitraryTolerances = True
-        dim.FormatSpecOverTolerance = nz("%.*f" % (dp, u))
-        dim.FormatSpecUnderTolerance = nz("%.*f" % (dp, -u))
+        dim.FormatSpecOverTolerance = nz(tidy("%.*f" % (dp, u)))
+        dim.FormatSpecUnderTolerance = nz(tidy("%.*f" % (dp, -u)))
     else:
         u, l_ = float(upper), -float(lower)
         dim.EqualTolerance = False
         dim.OverTolerance = u
         dim.UnderTolerance = l_
         dim.ArbitraryTolerances = True
-        dim.FormatSpecOverTolerance = nz("%+.*f" % (dp, u))
-        dim.FormatSpecUnderTolerance = nz("%+.*f" % (dp, l_))
+        dim.FormatSpecOverTolerance = nz(tidy("%+.*f" % (dp, u)))
+        dim.FormatSpecUnderTolerance = nz(tidy("%+.*f" % (dp, l_)))
     style_value(dim)
     try:
         # a tolerance can make the text too wide for a short dimension
@@ -235,10 +236,36 @@ _LEAD = re.compile(r"(?<![\d.])0(?=\.\d)")
 
 
 def no_leading_zero():
-    """ASME Y14.5 inch values have no zero before the point ('.500').
-    TechDraw always writes one, so DrawingKit writes such values out."""
-    from . import standards, textlayer
+    """No zero before the point ('.500'): ASME Y14.5 inch values, or always
+    or never as the Drawing properties say. TechDraw always writes one, so
+    DrawingKit writes such values out."""
+    from . import props, standards, textlayer
+    how = props.leading_zero()
+    if how != "auto":
+        return how == "drop"
     return textlayer.values_unit() == "in" and standards.is_asme()
+
+
+def trailing_zeros():
+    """'auto' (as made), 'keep' or 'drop' (Drawing properties)."""
+    from . import props
+    return props.trailing_zeros()
+
+
+def tidy(text):
+    """A number as the trailing-zeros setting writes it ('12.50' -> '12.5'
+    when they are dropped; else as it is)."""
+    if trailing_zeros() == "drop":
+        from . import textlayer
+        return textlayer._drop_zeros(text or "")
+    return text
+
+
+def _letter(default="f"):
+    """The format letter for a value: 'f' keeps trailing zeros, 'w' drops
+    them."""
+    how = trailing_zeros()
+    return {"keep": "f", "drop": "w"}.get(how, default)
 
 
 def drop_leading_zero(text):
@@ -358,7 +385,11 @@ def style_value(dim, value=None):
         value = _measured(dim)
         if value is None:
             return changed_tol    # not measured yet: '.000' would be wrong
-    inch = no_leading_zero() or textlayer.values_unit() == "in"
+    from . import props
+    # as the standard, no leading zero means an ASME inch sheet; set by
+    # hand it can be a millimetre one too
+    inch = textlayer.values_unit() == "in" or \
+        (props.leading_zero() == "auto" and no_leading_zero())
     value = float(value) / (25.4 if inch else 1.0)
     nz = drop_leading_zero if no_leading_zero() else (lambda t: t)
     if dual_on:
@@ -391,6 +422,25 @@ def style_value(dim, value=None):
         dim.FormatSpec = text
         changed = True
     return changed
+
+
+def restyle_numbers(dim):
+    """Write a dimension's numbers again after the leading or trailing zero
+    setting changed. A value typed over by hand is left alone. True if
+    anything changed."""
+    try:
+        if dim.Arbitrary and not getattr(dim, FORMAT_PROP, "") and not is_limits(dim):
+            return False
+        props_ = ("FormatSpec", "FormatSpecOverTolerance", "FormatSpecUnderTolerance")
+        before = tuple(getattr(dim, k) for k in props_)
+        m = _TOKEN.search(value_spec(dim))
+        letter = m.group(3).lower() if m and m.group(3) in "fwFW" else "f"
+        set_dimension(dim, letter=letter, **read_dimension(dim))
+        return before != tuple(getattr(dim, k) for k in props_)
+    except Exception as e:
+        import FreeCAD as App
+        App.Console.PrintWarning("DrawingKit zeros: %s: %s\n" % (dim.Label, e))
+        return False
 
 
 def refresh_values(doc_or_page):
@@ -506,7 +556,7 @@ def _dual_deviations(dim, on):
         changed = False
         for prop, v in (("FormatSpecOverTolerance", over), ("FormatSpecUnderTolerance", under)):
             cur = getattr(dim, prop) or ""
-            plain = nz("%+.*f" % (dp, v))
+            plain = nz(tidy("%+.*f" % (dp, v)))
             if strip_dual(cur) != plain:
                 continue              # typed by hand: left alone
             want = plain + (" [%s]" % secondary_text(v, dp, sign=True) if on else "")

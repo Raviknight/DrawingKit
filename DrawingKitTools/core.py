@@ -315,6 +315,19 @@ def create_page(doc, size, orientation, templates=None, drawingkit_template=True
     except Exception as e:
         App.Console.PrintWarning("DrawingKit title block defaults: %s\n" % e)
     try:
+        from . import props
+        company = props.company()
+        if company:
+            # the company's drawing properties, as a template's; locked
+            # like the drawing's other sheets
+            others = [o for o in doc.Objects
+                      if o.isDerivedFrom("TechDraw::DrawPage") and o is not page]
+            props.apply_page(page, company)
+            if any(props.is_locked(o) for o in others):
+                props.set_locked(page, True)
+    except Exception as e:
+        App.Console.PrintWarning("DrawingKit drawing properties: %s\n" % e)
+    try:
         renumber_sheets(doc)
     except Exception:
         pass
@@ -3572,15 +3585,17 @@ def add_center_marks(view, keep=None):
     clear_center_marks(view)
     from . import lineweights
     weight = lineweights.centre_line()     # the sheet's thin line
+    from . import props
+    col = props.rgb(props.colour("centre_colour"))
     tags = []
     for (x0, y0), (x1, y1) in segs:
         tag = view.makeCosmeticLine(App.Vector(x0, y0, 0), App.Vector(x1, y1, 0),
-                                    CENTER_LINE_STYLE, weight)
+                                    CENTER_LINE_STYLE, weight, col)
         if tag:
             tags.append(tag)
     for cx, cy, R in circles:
         tag = view.makeCosmeticCircle(App.Vector(cx, cy, 0), R,
-                                      CENTER_LINE_STYLE, weight)
+                                      CENTER_LINE_STYLE, weight, col)
         if tag:
             tags.append(tag)
     remap = fix_line_types(view, tags)

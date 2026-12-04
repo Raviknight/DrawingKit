@@ -154,12 +154,24 @@ def section_caption(letter, std=None, scale_txt=None):
     return cap
 
 
-def detail_caption(letter, scale_txt, std=None):
+DETAIL_FORMATS = {"detail_scale": "DETAIL %(l)s SCALE %(s)s",
+                  "detail_paren": "DETAIL %(l)s (%(s)s)",
+                  "letter_paren": "%(l)s (%(s)s)",
+                  "detail": "DETAIL %(l)s",
+                  "letter": "%(l)s"}
+
+
+def detail_caption(letter, scale_txt, std=None, style=None):
+    """'DETAIL B SCALE 2 : 1' (ASME) or 'B (2 : 1)' (ISO), unless the
+    Drawing properties pick another label style."""
     std = std or current()
     scale_txt = scale_txt.replace(":", " : ") if " : " not in scale_txt else scale_txt
-    if std == "ASME":
-        return "DETAIL %s SCALE %s" % (letter, scale_txt)
-    return "%s (%s)" % (letter, scale_txt)
+    if style is None:
+        from . import props
+        style = props.detail_label()
+    if style not in DETAIL_FORMATS:
+        style = "detail_scale" if std == "ASME" else "letter_paren"
+    return DETAIL_FORMATS[style] % {"l": letter, "s": scale_txt}
 
 
 def default_first_angle(std=None):

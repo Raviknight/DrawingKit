@@ -4643,17 +4643,43 @@ class SimplifiedGear:
             len(done), "simplified" if on else "with every tooth"))
 
 
+class ColourButton(QtWidgets.QPushButton):
+    """A button showing a colour; a click picks another."""
+
+    def __init__(self, value=None, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(110)
+        self.set_value(value or "#000000")
+        self.clicked.connect(self.pick)
+
+    def value(self):
+        return self._value
+
+    def set_value(self, v):
+        from . import props
+        self._value = props._hex(v)
+        light = sum(props.rgb(self._value)) > 1.6
+        self.setText("Black" if self._value == "#000000" else self._value)
+        self.setStyleSheet("background:%s;color:%s" % (self._value, "#000" if light else "#fff"))
+
+    def pick(self):
+        c = QtWidgets.QColorDialog.getColor(QtGui.QColor(self._value), self, "Colour")
+        if c.isValid():
+            self.set_value(c.name())
+
+
 class PropertiesDialog(QtWidgets.QDialog):
     """Drawing properties in tabs (as Onshape's panel): standard and units,
     dimensions, text, views and lines; load from or save to a file."""
 
-    def __init__(self, page, settings, parent=None):
+    def __init__(self, page, settings, parent=None, locked=False):
         from . import lineweights, props, standards
         super().__init__(parent or Gui.getMainWindow())
         self.setWindowTitle("Drawing properties - %s" % page.Label)
         self.props = props
         lay = QtWidgets.QVBoxLayout(self)
         tabs = QtWidgets.QTabWidget()
+        self.tabs = tabs
         lay.addWidget(tabs)
 
         def tab(name):
@@ -4692,7 +4718,12 @@ class PropertiesDialog(QtWidgets.QDialog):
         self.units = QtWidgets.QCheckBox("Show units after values (mm, in)")
         self.units.setChecked(bool(s["show_units"]))
         f.addRow("", self.units)
-        f.addRow(QtWidgets.QLabel("ASME inch values drop the leading zero (.50) by themselves."))
+        self.leading = ui.combo(props.LEADING, s.get("leading_zero", "auto"), 210)
+        f.addRow("Zero before the point", self.leading)
+        self.trailing = ui.combo(props.TRAILING, s.get("trailing_zeros", "auto"), 210)
+        self.trailing.setToolTip("As made: TechDraw's own dimensions drop them, values set "
+                                 "in Edit dimension keep them")
+        f.addRow("Zeros at the end", self.trailing)
 
         f = tab("Dimensions")
         self.dim_size = spin(s["dim_size"], 1.0, 20.0, 0.5, 2)
@@ -4701,6 +4732,8 @@ class PropertiesDialog(QtWidgets.QDialog):
         f.addRow("Arrowhead size", self.arrow_size)
         self.arrow_style = ui.combo(list(enumerate(props.ARROW_STYLES)), int(s["arrow_style"]), 170)
         f.addRow("Arrowhead", self.arrow_style)
+        self.dim_colour = ColourButton(s.get("dim_colour"))
+        f.addRow("Colour (dimensions, balloons)", self.dim_colour)
         note = QtWidgets.QLabel("Text gap and extension line lengths are fixed by TechDraw; "
                                 "precision is on the first tab.")
         note.setWordWrap(True)
@@ -4709,10 +4742,15 @@ class PropertiesDialog(QtWidgets.QDialog):
         f = tab("Text")
         self.text = ui.TextStyleRow(s["text_size"], s["font"])
         f.addRow("Notes, symbols, frames, tables", row(*self.text.widgets()[1:]))
+        self.note_colour = ColourButton(s.get("note_colour"))
+        f.addRow("Their colour", self.note_colour)
         f.addRow(QtWidgets.QLabel("The font is the drawing font: dimensions and the title "
                                   "block of new sheets use it too."))
         self.caption = ui.TextStyleRow(s["caption_size"], s["caption_font"])
         f.addRow("View captions (SECTION A-A)", row(*self.caption.widgets()[1:]))
+        self.detail_label = ui.combo(props.DETAIL_LABELS, s.get("detail_label", "auto"), 210)
+        self.detail_label.setToolTip("As the standard: DETAIL B SCALE 2 : 1 (ASME), B (2 : 1) (ISO)")
+        f.addRow("Detail view label", self.detail_label)
 
         f = tab("Views and lines")
         self.preset = ui.combo([(-1, "Own")] + [(i, n) for i, (n, _a, _b) in
@@ -4730,6 +4768,8 @@ class PropertiesDialog(QtWidgets.QDialog):
         f.addRow("Line weights", self.preset)
         f.addRow("Thick (visible outlines)", self.thick)
         f.addRow("Thin (hidden, centre, dimensions)", self.thin)
+        self.centre_colour = ColourButton(s.get("centre_colour"))
+        f.addRow("Centre marks and lines colour", self.centre_colour)
         self.hidden_new = QtWidgets.QCheckBox("Hidden lines on new views")
         self.hidden_new.setChecked(bool(s["hidden_new"]))
         self.marks_new = QtWidgets.QCheckBox("Centre marks and centre lines on new views")
@@ -4741,15 +4781,36 @@ class PropertiesDialog(QtWidgets.QDialog):
         self.gears.setChecked(bool(s.get("gears_simplified", True)))
         f.addRow("", self.gears)
 
+        from . import titleblock
+        comp = QtWidgets.QHBoxLayout()
+        self.lock = QtWidgets.QCheckBox("Locked to the company file")
+        self.lock.setToolTip("This sheet takes its properties from the company file each time "
+                             "this box opens, and they can't be changed here")
+        self.lock.setChecked(bool(locked))
+        self.lock.toggled.connect(self._locked)
+        comp.addWidget(self.lock)
+        cpath = titleblock.company_file()
+        self.comp_label = QtWidgets.QLabel("Company file: %s" % (
+            os.path.basename(cpath) if cpath else "none (choose it in the Title block form)"))
+        comp.addWidget(self.comp_label)
+        comp.addStretch(1)
+        lay.addLayout(comp)
         btns = QtWidgets.QHBoxLayout()
-        load = QtWidgets.QPushButton("Load from file...")
-        load.setToolTip("Fill this box from a properties file (e.g. the company's)")
-        load.clicked.connect(self.load)
-        save = QtWidgets.QPushButton("Save to file...")
-        save.setToolTip("Save these settings for other drawings or the whole team")
-        save.clicked.connect(self.save)
-        btns.addWidget(load)
-        btns.addWidget(save)
+        upd = QtWidgets.QPushButton("Update from company file")
+        upd.setToolTip("Fill this box from the drawing properties kept in the company file "
+                       "(the title block's, on a shared drive)")
+        upd.clicked.connect(self.from_company)
+        more = QtWidgets.QPushButton("More")
+        menu = QtWidgets.QMenu(more)
+        menu.addAction("Save to company file", self.to_company)
+        menu.addSeparator()
+        menu.addAction("Load from file...", self.load)
+        menu.addAction("Save to file...", self.save)
+        more.setMenu(menu)
+        for b in (upd, more):
+            b.setEnabled(bool(cpath) or b is more)
+        btns.addWidget(upd)
+        btns.addWidget(more)
         btns.addStretch(1)
         box = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok
                                          | QtWidgets.QDialogButtonBox.Cancel)
@@ -4762,6 +4823,36 @@ class PropertiesDialog(QtWidgets.QDialog):
                                 "the settings new sheets, views, dimensions and notes start with.")
         foot.setWordWrap(True)
         lay.addWidget(foot)
+        self.lock.setEnabled(bool(cpath))
+        self._locked(self.lock.isChecked())
+
+    def _locked(self, on):
+        if on:
+            got = self.props.company()
+            if not got:
+                QtWidgets.QMessageBox.information(
+                    self, "Drawing properties", "The company file has no drawing properties "
+                    "yet: set them here, then More > Save to company file.")
+                self.lock.setChecked(False)
+                return
+            self.fill(got)
+        self.tabs.setEnabled(not on)
+
+    def from_company(self):
+        got = self.props.company()
+        if not got:
+            QtWidgets.QMessageBox.information(self, "Drawing properties",
+                                              "The company file has no drawing properties yet.")
+            return
+        self.fill(got)
+
+    def to_company(self):
+        try:
+            path = self.props.save_company(self.values())
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "Drawing properties", str(e))
+            return
+        say("Drawing properties saved to the company file %s" % path)
 
     def values(self):
         tsize, tfont = self.text.value()
@@ -4775,7 +4866,12 @@ class PropertiesDialog(QtWidgets.QDialog):
                 "caption_size": csize, "caption_font": cfont,
                 "thick": self.thick.value(), "thin": self.thin.value(),
                 "hidden_new": self.hidden_new.isChecked(), "marks_new": self.marks_new.isChecked(),
-                "gears_simplified": self.gears.isChecked()}
+                "gears_simplified": self.gears.isChecked(),
+                "leading_zero": self.leading.currentData(),
+                "trailing_zeros": self.trailing.currentData(),
+                "detail_label": self.detail_label.currentData(),
+                "dim_colour": self.dim_colour.value(), "note_colour": self.note_colour.value(),
+                "centre_colour": self.centre_colour.value()}
 
     def fill(self, s):
         from . import standards
@@ -4807,6 +4903,14 @@ class PropertiesDialog(QtWidgets.QDialog):
             self.marks_new.setChecked(bool(s["marks_new"]))
         if "gears_simplified" in s:
             self.gears.setChecked(bool(s["gears_simplified"]))
+        for key, w in (("leading_zero", self.leading), ("trailing_zeros", self.trailing),
+                       ("detail_label", self.detail_label)):
+            if key in s:
+                w.setCurrentIndex(max(0, w.findData(s[key])))
+        for key, w in (("dim_colour", self.dim_colour), ("note_colour", self.note_colour),
+                       ("centre_colour", self.centre_colour)):
+            if key in s:
+                w.set_value(s[key])
 
     def load(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Drawing properties file", "",
@@ -4847,13 +4951,18 @@ class DrawingProperties:
             warn("Select the page (or a view on it) first.")
             return
         s = props.clean(props.stored(page), props.current(page))
-        dlg = PropertiesDialog(page, s)
+        dlg = PropertiesDialog(page, s, locked=props.is_locked(page))
         if not (dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()):
             return
         values = dlg.values()
+        lock = dlg.lock.isChecked()
         doc = page.Document
-        n = run_in_transaction(doc, "DrawingKit drawing properties",
-                               lambda: props.apply_page(page, values))
+
+        def work():
+            if lock != props.is_locked(page):
+                props.set_locked(page, lock)
+            return props.apply_page(page, values)
+        n = run_in_transaction(doc, "DrawingKit drawing properties", work)
         doc.recompute()
         say("Drawing properties applied to %s (%d change(s)); new items follow them"
             % (page.Label, n))

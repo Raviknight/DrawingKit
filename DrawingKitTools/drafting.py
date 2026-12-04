@@ -281,6 +281,17 @@ def add_centerline(view, a, b):
     else:
         names, mode = [_vertex_name(view, a), _vertex_name(view, b)], 2
     tag = view.makeCenterLine(names, mode)
+    from . import props
+    col = props.colour("centre_colour")
+    if tag and col != props.BLACK:
+        try:
+            cl = view.getCenterLine(tag)
+            fmt = dict(cl.Format)
+            fmt["color"] = props.rgb(col) + (0.0,)
+            cl.Format = fmt
+            view.replaceCenterLine(cl)
+        except Exception:
+            pass          # TechDraw's own colour then
     view.recompute()
     return tag
 

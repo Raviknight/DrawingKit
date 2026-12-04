@@ -24,9 +24,130 @@ ARROW_STYLES = ["Filled arrow", "Open arrow", "Tick", "Dot", "Open circle", "For
                 "Filled triangle", "None"]
 
 KEYS = ("standard", "projection", "decimals", "show_units",
-        "dim_size", "arrow_size", "arrow_style",
-        "text_size", "font", "caption_size", "caption_font",
-        "thick", "thin", "hidden_new", "marks_new", "gears_simplified")
+        "leading_zero", "trailing_zeros",
+        "dim_size", "arrow_size", "arrow_style", "dim_colour",
+        "text_size", "font", "note_colour", "caption_size", "caption_font",
+        "detail_label",
+        "thick", "thin", "centre_colour", "hidden_new", "marks_new", "gears_simplified")
+
+# zero before the point: as the standard (ASME inch drops it), always, never
+LEAD_PREF = "LeadingZero"
+LEADING = [("auto", "As the standard"), ("keep", "Always (0.50)"),
+           ("drop", "Never (.50)")]
+# zeros at the end: as made (TechDraw drops them, DrawingKit's edits keep
+# them), always kept, always dropped
+TRAIL_PREF = "TrailingZeros"
+TRAILING = [("auto", "As made"), ("keep", "Keep (12.50)"), ("drop", "Drop (12.5)")]
+# the caption of a detail view
+DETAIL_PREF = "DetailLabel"
+DETAIL_LABELS = [("auto", "As the standard"),
+                 ("detail_scale", "DETAIL B SCALE 2 : 1"),
+                 ("detail_paren", "DETAIL B (2 : 1)"),
+                 ("letter_paren", "B (2 : 1)"),
+                 ("detail", "DETAIL B"),
+                 ("letter", "B")]
+# colour per kind of annotation (#rrggbb)
+COLOUR_PREFS = {"dim_colour": "DimensionColour", "note_colour": "NoteColour",
+                "centre_colour": "CentreColour"}
+BLACK = "#000000"
+TD_DIM_COLOUR = ("User parameter:BaseApp/Preferences/Mod/TechDraw/Dimensions", "Color")
+LOCK_PROP = "DrawingKitPropertiesLocked"
+
+
+def _pref(name, default, choices):
+    try:
+        v = App.ParamGet(PREFS).GetString(name, default) or default
+    except Exception:
+        v = default
+    return v if v in [c for c, _ in choices] else default
+
+
+def leading_zero():
+    return _pref(LEAD_PREF, "auto", LEADING)
+
+
+def trailing_zeros():
+    return _pref(TRAIL_PREF, "auto", TRAILING)
+
+
+def detail_label():
+    return _pref(DETAIL_PREF, "auto", DETAIL_LABELS)
+
+
+def _hex(v):
+    v = str(v or "").strip()
+    if len(v) == 7 and v.startswith("#"):
+        try:
+            int(v[1:], 16)
+            return v.lower()
+        except ValueError:
+            pass
+    return BLACK
+
+
+def colour(key):
+    """'#rrggbb' for 'dim_colour', 'note_colour' or 'centre_colour'."""
+    try:
+        return _hex(App.ParamGet(PREFS).GetString(COLOUR_PREFS[key], BLACK))
+    except Exception:
+        return BLACK
+
+
+def rgb(hexs):
+    """'#ff8000' -> (1.0, 0.502, 0.0)"""
+    h = _hex(hexs)
+    return tuple(int(h[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
+
+
+def is_locked(page):
+    return bool(getattr(page, LOCK_PROP, False))
+
+
+def set_locked(page, on):
+    if LOCK_PROP not in page.PropertiesList:
+        page.addProperty("App::PropertyBool", LOCK_PROP, "DrawingKit",
+                         "Drawing properties come from the company file and are not changed by hand")
+        page.setEditorMode(LOCK_PROP, 2)
+    setattr(page, LOCK_PROP, bool(on))
+
+
+def company():
+    """The drawing properties in the company file (the title block's), or {}."""
+    from . import titleblock
+    path = titleblock.company_file()
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return clean(data.get(FILE_KEY, {})) if isinstance(data, dict) else {}
+
+
+def save_company(s, path=None):
+    """Write the drawing properties into the company file, keeping what else
+    it holds (the title block defaults)."""
+    from . import titleblock
+    path = path or titleblock.company_file()
+    if not path:
+        raise ValueError("No company file chosen")
+    data = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        pass
+    if not isinstance(data, dict):
+        data = {}
+    data[FILE_KEY] = clean(s)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False, sort_keys=True)
+        f.write("\n")
+    return path
+
+
+FILE_KEY = "drawingkit_properties"
 
 
 def current(page=None):
@@ -55,7 +176,11 @@ def current(page=None):
             "thick": thick, "thin": thin,
             "hidden_new": dk.GetBool("HiddenOnNewViews", False),
             "marks_new": dk.GetBool("MarksOnNewViews", False),
-            "gears_simplified": dk.GetBool("SimplifiedGears", True)}
+            "gears_simplified": dk.GetBool("SimplifiedGears", True),
+            "leading_zero": leading_zero(), "trailing_zeros": trailing_zeros(),
+            "detail_label": detail_label(),
+            "dim_colour": colour("dim_colour"), "note_colour": colour("note_colour"),
+            "centre_colour": colour("centre_colour")}
 
 
 def stored(page):
@@ -101,6 +226,27 @@ def set_defaults(s):
     dk.SetBool("MarksOnNewViews", bool(s.get("marks_new")))
     if "gears_simplified" in s:
         dk.SetBool("SimplifiedGears", bool(s["gears_simplified"]))
+    for key, name, choices in (("leading_zero", LEAD_PREF, LEADING),
+                               ("trailing_zeros", TRAIL_PREF, TRAILING),
+                               ("detail_label", DETAIL_PREF, DETAIL_LABELS)):
+        if s.get(key) in [c for c, _ in choices]:
+            dk.SetString(name, s[key])
+    for key, name in COLOUR_PREFS.items():
+        if key in s:
+            dk.SetString(name, _hex(s[key]))
+    if "dim_colour" in s:
+        # TechDraw's own new dimensions and balloons: 0xRRGGBBAA
+        r, g, b = (int(round(c * 255)) for c in rgb(s["dim_colour"]))
+        App.ParamGet(TD_DIM_COLOUR[0]).SetUnsigned(TD_DIM_COLOUR[1],
+                                                   (r << 24) | (g << 16) | (b << 8))
+    # new dimensions get the places and the trailing zeros (TechDraw's own
+    # format preference wins over its decimals one when set)
+    if "decimals" in s:
+        letter = "f" if trailing_zeros() == "keep" else "w"
+        if trailing_zeros() == "auto":
+            cur = td.GetString("formatSpec", "")
+            letter = "w" if cur.endswith("w") or not cur else "f"
+        td.SetString("formatSpec", "%%.%d%s" % (int(s["decimals"]), letter))
 
 
 def style_dimension(obj, s=None):
@@ -130,6 +276,15 @@ def style_dimension(obj, s=None):
         if "Font" in vo.PropertiesList and s.get("font") and vo.Font != s["font"]:
             vo.Font = s["font"]
             done = True
+        if "Color" in vo.PropertiesList and s.get("dim_colour"):
+            want = rgb(s["dim_colour"])
+            try:
+                have = tuple(vo.Color)[:3]
+            except Exception:
+                have = None
+            if have is None or any(abs(a - b) > 0.003 for a, b in zip(have, want)):
+                vo.Color = want
+                done = True
     if obj.isDerivedFrom("TechDraw::DrawViewDimension") and "show_units" in s \
             and "ShowUnits" in obj.PropertiesList and bool(obj.ShowUnits) != bool(s["show_units"]):
         obj.ShowUnits = bool(s["show_units"])
@@ -154,13 +309,15 @@ def apply_page(page, s):
             if v.isDerivedFrom("TechDraw::DrawProjGroup") and str(v.ProjectionType) != "Default":
                 v.ProjectionType = proj
         n += 1
-    if s.get("standard") != was.get("standard"):
+    if s.get("standard") != was.get("standard") or \
+            s.get("detail_label") != was.get("detail_label"):
         # captions, weld lines and dimension style follow a changed standard
         # (not otherwise: a sheet drawn to another standard keeps its own)
         try:
             n += standards.apply_to_page(page) or 0
         except Exception as e:
             App.Console.PrintWarning("DrawingKit properties: standard: %s\n" % e)
+    zeros = any(s.get(k) != was.get(k) for k in ("leading_zero", "trailing_zeros"))
     every = page.getAllViews() if hasattr(page, "getAllViews") else page.Views
     for v in every:
         try:
@@ -168,6 +325,10 @@ def apply_page(page, s):
                     v.isDerivedFrom("TechDraw::DrawViewBalloon"):
                 if style_dimension(v, s):
                     n += 1
+                if zeros and v.isDerivedFrom("TechDraw::DrawViewDimension"):
+                    from . import dims
+                    if dims.restyle_numbers(v):
+                        n += 1
             elif annot.is_annotation(v) and getattr(v, annot.KIND, "") != "hatch":
                 before = annot.text_style(v)
                 if before == (s.get("text_size") or before[0], s.get("font") or before[1]):
@@ -180,6 +341,8 @@ def apply_page(page, s):
             App.Console.PrintWarning("DrawingKit properties: %s: %s\n" % (v.Label, e))
     if s.get("thick") and s.get("thin"):
         n += lineweights.apply_page(page, float(s["thick"]), float(s["thin"]))
+    elif s.get("centre_colour") != was.get("centre_colour"):
+        n += core.refresh_center_marks(core.part_views(page))
     if PAGE_PROP not in page.PropertiesList:
         page.addProperty("App::PropertyString", PAGE_PROP, "DrawingKit",
                          "Drawing properties last applied to this sheet")
@@ -190,7 +353,7 @@ def apply_page(page, s):
 
 def save_file(s, path):
     with open(path, "w", encoding="utf-8") as f:
-        json.dump({"drawingkit_properties": clean(s)}, f, indent=2, sort_keys=True)
+        json.dump({FILE_KEY: clean(s)}, f, indent=2, sort_keys=True)
 
 
 def load_file(path):
@@ -198,7 +361,7 @@ def load_file(path):
         data = json.load(f)
     if not isinstance(data, dict):
         raise ValueError("Not a DrawingKit properties file")
-    return clean(data.get("drawingkit_properties", data))
+    return clean(data.get(FILE_KEY, data))
 
 
 def new_views(views):

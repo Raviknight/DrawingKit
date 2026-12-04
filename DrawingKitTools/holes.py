@@ -613,9 +613,10 @@ def value_spec(decimals=None):
     zeros like TechDraw's own dimensions, so a sheet reads consistently.
     In inches it is '%.3f': three places, as inch drawings write them
     (``decimals`` sets the places in either unit)."""
+    from . import dims
     if _inch():
-        return "%%.%df" % (3 if decimals is None else decimals)
-    return "%%.%dw" % (2 if decimals is None else decimals)
+        return "%%.%d%s" % (3 if decimals is None else decimals, dims._letter("f"))
+    return "%%.%d%s" % (2 if decimals is None else decimals, dims._letter("w"))
 
 
 def _inch():
@@ -629,11 +630,14 @@ def _len(v, decimals=None):
     """A length typed into a callout (depth, counterbore or countersink
     size), in the unit TechDraw writes the measured value in: three
     places in inches, up to two in mm, unless ``decimals`` says."""
+    from . import dims
     if _inch():
-        from . import dims
-        t = "%.*f" % (3 if decimals is None else decimals, v / 25.4)
-        return dims.drop_leading_zero(t) if dims.no_leading_zero() else t
-    return _n(v, 2 if decimals is None else decimals)
+        t = dims.tidy("%.*f" % (3 if decimals is None else decimals, v / 25.4))
+    elif dims.trailing_zeros() == "keep":
+        t = "%.*f" % (2 if decimals is None else decimals, v)
+    else:
+        t = _n(v, 2 if decimals is None else decimals)
+    return dims.drop_leading_zero(t) if dims.no_leading_zero() else t
 
 
 def fill_value(spec, value, decimals=None):

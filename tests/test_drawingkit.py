@@ -989,6 +989,97 @@ class TestDrawingProperties(DocTest):
         self.assertEqual((back["decimals"], back["font"]), (1, "osifont"))
         self.assertNotIn("bogus", back)
 
+    def _page_dim(self):
+        page = core.create_page(self.doc, "A4", "Landscape")
+        g = core.add_standard_views(page, [self.box], front=FRONT)
+        self.doc.recompute()
+        dim = self.doc.addObject("TechDraw::DrawViewDimension", "Dim")
+        dim.Type = "DistanceX"
+        dim.References2D = [(g.Anchor, "Edge0")]
+        page.addView(dim)
+        self.doc.recompute()
+        return page, dim
+
+    def test_zero_switches(self):
+        from DrawingKitTools import dims
+        page, dim = self._page_dim()
+        dims.set_dimension(dim, decimals=2, tol="symmetric", upper=0.1)
+        self.assertEqual((dim.FormatSpec, dim.FormatSpecOverTolerance), ("%.2f", "0.10"))
+        # trailing zeros dropped: the value's format and the tolerance
+        self.props.apply_page(page, dict(self.props.current(page), trailing_zeros="drop"))
+        self.assertEqual((dim.FormatSpec, dim.FormatSpecOverTolerance), ("%.2w", "0.1"))
+        self.assertEqual(App.ParamGet(self.props.TD_DIMS).GetString("formatSpec", ""), "%.2w")
+        # no zero before the point either (a mm sheet): written out
+        self.props.apply_page(page, dict(self.props.current(page), leading_zero="drop"))
+        self.assertEqual(dim.FormatSpecOverTolerance, ".1")
+        # both kept again
+        self.props.apply_page(page, dict(self.props.current(page), leading_zero="keep",
+                                         trailing_zeros="keep"))
+        self.assertEqual((dim.FormatSpec, dim.FormatSpecOverTolerance), ("%.2f", "0.10"))
+        self.assertEqual(App.ParamGet(self.props.TD_DIMS).GetString("formatSpec", ""), "%.2f")
+        # typed over by hand: left alone
+        dim.Arbitrary, dim.FormatSpec = True, "SEE NOTE"
+        self.props.apply_page(page, dict(self.props.current(page), trailing_zeros="drop"))
+        self.assertEqual(dim.FormatSpec, "SEE NOTE")
+
+    def test_detail_label_style(self):
+        from DrawingKitTools import standards
+        self.assertEqual(standards.detail_caption("B", "2:1", "ASME", style="auto"),
+                         "DETAIL B SCALE 2 : 1")
+        self.assertEqual(standards.detail_caption("B", "2:1", "ISO", style="auto"), "B (2 : 1)")
+        App.ParamGet(self.props.PREFS).SetString(self.props.DETAIL_PREF, "detail_paren")
+        self.assertEqual(standards.detail_caption("B", "2:1", "ISO"), "DETAIL B (2 : 1)")
+        self.assertEqual(standards.detail_caption("C", "5 : 1", "ASME", style="letter"), "C")
+
+    def test_colours(self):
+        from DrawingKitTools import annot
+        page, dim = self._page_dim()
+        note = annot.add_note(page, (60, 60), ["NOTE"])
+        self.assertNotIn("#c00000", note.Symbol)
+        self.props.apply_page(page, dict(self.props.current(page), dim_colour="#0000FF",
+                                         note_colour="#c00000", centre_colour="#00a000"))
+        self.assertIn("#c00000", note.Symbol)
+        self.assertNotIn("#000000", note.Symbol)
+        if dim.ViewObject is not None:
+            self.assertEqual(tuple(round(c, 3) for c in dim.ViewObject.Color)[:3], (0.0, 0.0, 1.0))
+        self.assertEqual(self.props.colour("centre_colour"), "#00a000")
+        td = App.ParamGet(self.props.TD_DIM_COLOUR[0]).GetUnsigned(self.props.TD_DIM_COLOUR[1])
+        self.assertEqual(td, 0x0000FF00)
+        App.ParamGet(self.props.TD_DIM_COLOUR[0]).RemUnsigned(self.props.TD_DIM_COLOUR[1])
+        # centre marks drawn in their colour
+        view = [v for v in core.part_views(page)][0]
+        core.add_center_marks(view)
+        for tag in getattr(view, core.MARKS_PROP, []):
+            self.assertEqual(tuple(round(c, 3) for c in view.getCosmeticEdge(tag).Format["color"])[:3],
+                             (0.0, 0.627, 0.0))
+        # a bad colour is black
+        self.assertEqual(self.props._hex("red"), "#000000")
+
+    def test_company_file_and_lock(self):
+        import tempfile
+        from DrawingKitTools import titleblock
+        path = os.path.join(tempfile.mkdtemp(), "company.json")
+        titleblock.write_file(path, {"legal_owner_1": "ACME"})
+        old = titleblock.company_file
+        titleblock.company_file = lambda: path
+        try:
+            self.assertEqual(self.props.company(), {})
+            self.props.save_company(dict(self.props.current(), decimals=1, detail_label="letter"))
+            # the title block defaults are kept beside them
+            self.assertEqual(titleblock.read_file(path).get("legal_owner_1"), "ACME")
+            self.assertEqual(self.props.company()["decimals"], 1)
+            # a new sheet takes them, as from a template
+            page = core.create_page(self.doc, "A3", "Landscape")
+            self.assertEqual(self.props.stored(page)["detail_label"], "letter")
+            self.assertEqual(self.props.detail_label(), "letter")
+            self.assertFalse(self.props.is_locked(page))
+            self.props.set_locked(page, True)
+            # the next sheet of a locked drawing is locked too
+            page2 = core.create_page(self.doc, "A3", "Landscape")
+            self.assertTrue(self.props.is_locked(page2))
+        finally:
+            titleblock.company_file = old
+
 
 class TestSectionProjection(DocTest):
     """A section is oriented like the projected view on its side: first angle

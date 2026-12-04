@@ -308,6 +308,7 @@ class Sketch:
         self.font = font or default_font()
         self.body = None                 # the part that must not clash (no leader)
         self.glyphs = []                 # symbols drawn as lines: (char, x, y, size)
+        self.colour = None               # '#rrggbb'; None: the notes' colour
 
     def glyph(self, char, x, y, size):
         """Note a symbol drawn with lines (⌖, ⌀, Ⓜ...) at page point (x, y),
@@ -361,6 +362,7 @@ class Sketch:
         if not lead or not keep:
             return None
         other = Sketch(self.k, self.font)
+        other.colour = self.colour
         for it, pts in lead:
             other._add(it, pts)
         self.items = [it for it, _ in keep]
@@ -432,7 +434,14 @@ class Sketch:
         out.append('</g>')
         out.extend(texts)
         out.append('</svg>')
-        return "".join(out), ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+        svg = "".join(out)
+        col = self.colour
+        if col is None:
+            from . import props
+            col = props.colour("note_colour")
+        if col and col != "#000000":
+            svg = svg.replace("#000000", col)
+        return svg, ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
 
 
 def _box_edge_towards(cx, cy, w, h, px, py):
@@ -967,6 +976,8 @@ def render(sym):
         box = (ax + off.x, ay + off.y)
         sk = Sketch(text_scale(p), p.get("font"))
         kind = getattr(sym, KIND)
+        if kind == "hatch":
+            sk.colour = "#000000"        # part of the view, not an annotation
         fields = []
         if kind == "datum":
             letter = values.get("datum", p.get("letter", "A"))
