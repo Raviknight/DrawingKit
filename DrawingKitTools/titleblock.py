@@ -29,9 +29,9 @@ STYLE_PREF = "TitleBlockStyle"       # auto / ISO / ANSI
 
 # Fields worth saving as defaults: the same on every drawing
 SHARED = ["legal_owner_1", "company_address", "creator", "checked_by", "approval_person",
-          "general_tolerances", "units", "tol_1", "tol_2", "tol_3", "tol_4", "tol_angle",
+          "general_tolerances", "units", "tol_0", "tol_1", "tol_2", "tol_3", "tol_4", "tol_angle",
           "finish", "surface_note", "edge_note", "general_profile"]
-TOLERANCE_FIELDS = ["units", "tol_1", "tol_2", "tol_3", "tol_4", "tol_angle", "finish"]
+TOLERANCE_FIELDS = ["units", "tol_0", "tol_1", "tol_2", "tol_3", "tol_4", "tol_angle", "finish"]
 
 LABELS = {
     "legal_owner_1": "Owner / company", "company_address": "Company address",
@@ -41,27 +41,38 @@ LABELS = {
     "approval_person": "Approved by",
     "drawing_number": "Drawing number", "date_of_issue": "Date",
     "revision_index": "Revision", "sheet_number": "Sheet", "sheet_size": "Sheet size",
-    "units": "Dimensions in", "tol_1": "Tolerance X.X", "tol_2": "Tolerance X.XX",
+    "units": "Dimensions in", "tol_0": "Tolerance X", "tol_1": "Tolerance X.X", "tol_2": "Tolerance X.XX",
     "tol_3": "Tolerance X.XXX", "tol_4": "Tolerance X.XXXX", "tol_angle": "Angles",
     "finish": "Finish", "surface_note": "Surface texture note", "edge_note": "Edges note",
     "general_profile": "General profile tolerance",
 }
 ORDER = ["title", "title_2", "drawing_number", "part_material", "revision_index",
          "date_of_issue", "legal_owner_1", "company_address", "creator", "checked_by",
-         "approval_person", "general_tolerances", "units", "tol_1", "tol_2", "tol_3",
+         "approval_person", "general_tolerances", "units", "tol_0", "tol_1", "tol_2", "tol_3",
          "tol_4", "tol_angle", "finish", "general_profile", "surface_note", "edge_note",
          "scale", "sheet_number", "sheet_size"]
 
 
-def builtin_defaults(asme=None):
+def builtin_defaults(asme=None, unit=None):
+    """DrawingKit's own title block values for the standard and the unit
+    ('in' / 'mm'; else the one FreeCAD is set to)."""
     asme = standards.is_asme() if asme is None else asme
-    if asme:
-        return {"units": "INCHES", "tol_1": "±0.02", "tol_2": "±0.01", "tol_3": "±0.005",
-                "tol_4": "±0.0005", "tol_angle": "±0.5°", "finish": "125 µin Ra",
+    if unit is None:
+        from . import textlayer
+        unit = textlayer.values_unit()
+    if asme and unit == "mm":
+        return {"units": "MILLIMETERS", "tol_0": "±0.5", "tol_1": "±0.2", "tol_2": "±0.05",
+                "tol_angle": "±0.5°", "finish": "Ra 3.2",
                 "general_tolerances": "ASME Y14.5-2018",
                 "surface_note": "SURFACE TEXTURE PER ASME Y14.36",
-                "edge_note": "BREAK SHARP EDGES 0.005-0.015"}
-    return {"units": "MM", "general_tolerances": "ISO 2768-m"}
+                "edge_note": "BREAK SHARP EDGES 0.1-0.4"}
+    if asme:
+        return {"units": "INCHES", "tol_1": "±.02", "tol_2": "±.01", "tol_3": "±.005",
+                "tol_4": "±.0005", "tol_angle": "±0.5°", "finish": "125 µin Ra",
+                "general_tolerances": "ASME Y14.5-2018",
+                "surface_note": "SURFACE TEXTURE PER ASME Y14.36",
+                "edge_note": "BREAK SHARP EDGES .005-.015"}
+    return {"units": "INCHES" if unit == "in" else "MM", "general_tolerances": "ISO 2768-m"}
 
 
 def style():
@@ -73,8 +84,11 @@ def style():
         pref = App.ParamGet(PREFS).GetString(STYLE_PREF, "auto") or "auto"
     except Exception:
         pref = "auto"
-    if pref.upper() in ("ISO", "ANSI"):
-        return pref.lower()
+    if pref.upper() == "ANSI":
+        return "ansi"
+    if pref.upper() == "ISO":
+        from . import blocks
+        return blocks.METRIC            # DrawingKit's ISO block
     if pref.startswith("custom:"):
         from . import templates
         if templates.custom_design(pref) is not None:
@@ -210,17 +224,52 @@ def write_file(path, values):
     return path
 
 
-def load_defaults(asme=None, page=None, set_key=None):
+def load_defaults(asme=None, page=None, set_key=None, unit=None):
     """Built-in, then company file, then your own saved values, then the
-    default set (``set_key``, else the one ``page`` uses), if any."""
-    vals = builtin_defaults(asme)
+    default set (``set_key``, else the one ``page`` uses), if any. Saved
+    tolerances in the other unit than the sheet's (``unit``, else the
+    page's, else FreeCAD's) are left out; a set is taken as it is."""
+    unit = unit or _page_unit(page)
+    if asme is None and page is not None and is_ansi(page):
+        asme = True                       # an ASME block whatever the standard
+    if asme is None:
+        asme = standards.is_asme()
+    vals = builtin_defaults(asme, unit)
     for path in (company_file(), user_file()):
-        vals.update({k: v for k, v in read_file(path).items()})
+        vals.update(_fits_sheet(read_file(path), unit, asme))
     if set_key is None and page is not None:
         set_key = page_set(page)
     if set_key:
         vals.update({k: v for k, v in read_set(set_key).items() if k != SYMBOLS})
     return vals
+
+
+def _page_unit(page):
+    """'mm' / 'in' the page's title block is in (as its units field says),
+    else the unit FreeCAD is set to."""
+    from . import textlayer
+    if page is not None:
+        try:
+            if (_texts(page).get("units") or "").strip():
+                return textlayer.drawing_unit(page)
+        except Exception:
+            pass
+    return textlayer.values_unit()
+
+
+def _fits_sheet(saved, unit, asme):
+    """The saved defaults that suit the sheet: blank ones don't count (they
+    would blank DrawingKit's own values); tolerances in the other unit
+    stay out (an inch sheet doesn't get millimetre tolerances, nor the
+    other way round), and so does a general tolerance standard of the
+    other drawing standard ('ISO 2768-f' on an ASME sheet)."""
+    out = {k: v for k, v in saved.items() if not (isinstance(v, str) and not v.strip())}
+    if out.get("units") and units_label(out) != unit:
+        out = {k: v for k, v in out.items() if k not in TOLERANCE_FIELDS}
+    gen = (out.get("general_tolerances") or "").upper()
+    if gen and ("ASME" in gen or "Y14" in gen) != bool(asme):
+        out.pop("general_tolerances")
+    return out
 
 
 def save_user_defaults(values):
@@ -267,11 +316,12 @@ def _template_defaults(key):
 
 def units_label(vals):
     u = (vals.get("units") or "").strip().lower()
-    return "in" if u.startswith("inch") or u == "in" else (u or "mm")
+    return "in" if u.startswith("inch") or u in ("in", "in.") else "mm"
 
 
 def apply_tolerance_table(page, values=None):
-    """New sheets: put in the saved general tolerance table, if any."""
+    """New sheets: the saved general tolerances by size go in the title
+    block's own rows (DrawingKit's ISO block), if it has them."""
     from . import tables
     vals = load_defaults(page=page) if values is None else values
     data = vals.get(TOL_TABLE)
@@ -280,8 +330,8 @@ def apply_tolerance_table(page, values=None):
         if block_tolerance_data(page) is None:
             fill_block_tolerances(page, data or default_tolerances(page))
         return None
-    if data and tables.tolerance_table(page) is None:
-        return tables.set_tolerance_table(page, data, units_label(vals))
+    # a block with tolerances by places (ASME) or none: no table on a new
+    # sheet by itself; Tolerances by size... in the title block form adds one
     return None
 
 
@@ -468,7 +518,7 @@ def match_tolerance_mode(page):
     return set_template_variant(page, tol_mode=want)
 
 
-def set_template_variant(page, tol_row=None, style_=None, tol_mode=None):
+def set_template_variant(page, tol_row=None, style_=None, tol_mode=None, units=None):
     """Swap a DrawingKit template for another variant (ISO block with or
     without the tolerance row, or the ANSI block), keeping what was typed
     in and filling new fields from the defaults. False if the page's
@@ -483,6 +533,8 @@ def set_template_variant(page, tol_row=None, style_=None, tol_mode=None):
     style_ = style_ or page_style(page)
     if style_ != "iso" and not templates.fits(style_, size, orient):
         return False
+    if style_ == "ansi" and units is None:
+        units = templates.parse_units(path)       # as it is now, else FreeCAD's unit
     if tol_row is None:
         tol_row = has_tolerance_row(page)
     from . import tables
@@ -492,11 +544,19 @@ def set_template_variant(page, tol_row=None, style_=None, tol_mode=None):
     # the tolerances by size, wherever they are now (block rows or a table)
     tol_data = block_tolerance_data(page) or tables.tolerance_data(page)
     tpl.Template = templates.template_path(size, orient, first, tol_row=tol_row, style=style_,
-                                           tol_mode=tol_mode)
+                                           tol_mode=tol_mode, units=units)
     texts = dict(tpl.EditableTexts)
+    # tolerances typed for the other unit stay behind (the new block's own
+    # defaults come in for them)
+    other_unit = units is not None and (keep.get("units") or "").strip() and         units_label(keep) != units
     for k, v in keep.items():
-        if k in texts and k != "sheet_number":
+        if k in texts and k != "sheet_number" and not (other_unit and k in TOLERANCE_FIELDS):
             texts[k] = v
+    if other_unit:
+        # (FreeCAD itself keeps a field's text when the template changes)
+        for k in TOLERANCE_FIELDS:
+            if k in texts:
+                texts[k] = ("INCHES" if units == "in" else "MILLIMETERS") if k == "units" else ""
     tpl.EditableTexts = texts
     if block_tolerance_rows(page):
         if tol_data:
@@ -507,8 +567,8 @@ def set_template_variant(page, tol_row=None, style_=None, tol_mode=None):
                 page.Document.removeObject(t.Name)
         elif block_tolerance_data(page) is None:
             fill_block_tolerances(page, default_tolerances(page))
-    elif tol_data and tables.tolerance_table(page) is None and not str(style_).startswith("custom:"):
-        tables.set_tolerance_table(page, tol_data, units_label(texts))
+    # a block without rows for them: the tolerances by size don't become a
+    # table on the sheet by themselves (Tolerances by size... adds one)
     try:
         page.Document.recompute()
         core.move_tables_clear(page)      # off a taller title block

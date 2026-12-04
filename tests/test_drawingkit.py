@@ -3761,10 +3761,10 @@ class TestTitleBlockDefaults(DocTest):
         self.tb.write_file(self.company, {"legal_owner_1": "ACME", "finish": "Ra 1.6",
                                           "title": "not shared"})
         self.tb.save_user_defaults({"finish": "Ra 0.8"})
-        vals = self.tb.load_defaults(asme=True)
+        vals = self.tb.load_defaults(asme=True, unit="in")
         self.assertEqual(vals["legal_owner_1"], "ACME")
         self.assertEqual(vals["finish"], "Ra 0.8")
-        self.assertEqual(vals["tol_3"], "±0.005")
+        self.assertEqual(vals["tol_3"], "±.005")
         self.assertNotIn("title", vals)
 
     def test_new_sheet_gets_defaults_and_keeps_typed_fields(self):
@@ -3793,18 +3793,23 @@ class TestTitleBlockDefaults(DocTest):
 
     def test_ansi_title_block(self):
         from DrawingKitTools import templates
-        path = templates.template_path("ANSI C", "Landscape", False, self.tmp, style="ansi")
+        path = templates.template_path("ANSI C", "Landscape", False, self.tmp, style="ansi",
+                                       units="in")
         self.assertTrue(path.endswith("_ansi.svg"))
         self.assertEqual(templates.parse_name(path), ("ANSI C", "Landscape", False))
         _, title = core.drawing_area(path, *templates.page_size("ANSI C", "Landscape"))
         self.assertAlmostEqual(title[2] - title[0], templates.ANSI_W, places=3)
         self.assertAlmostEqual(title[3] - title[1], templates.ANSI_H, places=3)
-        # too narrow for it: the ISO block
-        self.assertFalse(templates.template_path("ANSI A", "Portrait", False, self.tmp,
-                                                 style="ansi").endswith("_ansi.svg"))
+        # too narrow for it side by side: the tolerance block goes on top
+        narrow = templates.template_path("ANSI A", "Portrait", False, self.tmp, style="ansi",
+                                         units="in")
+        self.assertTrue(narrow.endswith("_ansi.svg"))
+        _, title = core.drawing_area(narrow, *templates.page_size("ANSI A", "Portrait"))
+        self.assertAlmostEqual(title[2] - title[0], templates.ANSI_MAIN_W, places=3)
+        self.assertAlmostEqual(title[3] - title[1], 2 * templates.ANSI_H, places=3)
         page = core.create_page(self.doc, "ANSI C", "Landscape")
         self.tb.set_fields(page, {"title": "Saw guide", "legal_owner_1": "ACME"})
-        self.assertTrue(self.tb.set_template_variant(page, style_="ansi"))
+        self.assertTrue(self.tb.set_template_variant(page, style_="ansi", units="in"))
         texts = dict(page.Template.EditableTexts)
         for k in ("checked_by", "company_address", "title_2", "tol_4", "surface_note",
                   "edge_note", "sheet_size", "finish"):
@@ -3820,12 +3825,39 @@ class TestTitleBlockDefaults(DocTest):
 
     def test_ansi_gets_inch_defaults(self):
         page = core.create_page(self.doc, "ANSI B", "Landscape")
-        self.tb.set_template_variant(page, style_="ansi")
-        self.tb.apply_defaults(page, self.tb.load_defaults(asme=True))
+        self.tb.set_template_variant(page, style_="ansi", units="in")
+        self.tb.apply_defaults(page, self.tb.load_defaults(asme=True, page=page))
         texts = dict(page.Template.EditableTexts)
-        self.assertEqual(texts["tol_4"], "±0.0005")
+        self.assertEqual(texts["tol_4"], "±.0005")
         self.assertEqual(texts["general_tolerances"], "ASME Y14.5-2018")
         self.assertIn("Y14.36", texts["surface_note"])
+
+    def test_asme_in_millimetres(self):
+        from DrawingKitTools import templates, textlayer
+        # saved inch tolerances don't go on a millimetre sheet
+        self.tb.save_user_defaults({"units": "INCHES", "tol_2": "±.01", "legal_owner_1": "ACME"})
+        page = core.create_page(self.doc, "A3", "Landscape")
+        self.tb.set_template_variant(page, style_="ansi", units="mm")
+        self.assertTrue(page.Template.Template.endswith("_ansimm.svg"))
+        self.assertEqual(templates.parse_units(page.Template.Template), "mm")
+        self.tb.apply_defaults(page, self.tb.load_defaults(asme=True, page=page))
+        texts = dict(page.Template.EditableTexts)
+        self.assertEqual(texts["units"], "MILLIMETERS")
+        self.assertEqual((texts["tol_0"], texts["tol_1"], texts["tol_2"]), ("±0.5", "±0.2", "±0.05"))
+        self.assertNotIn("tol_3", texts)
+        self.assertEqual(texts["legal_owner_1"], "ACME")
+        with open(page.Template.Template, encoding="utf-8") as f:
+            svg = f.read()
+        self.assertIn(">X.XX<", svg)
+        self.assertNotIn(">.XXX<", svg)
+        g = textlayer.general_tolerances(page)
+        self.assertEqual(g["unit"], "mm")
+        self.assertEqual(g["linear_by_places"], {"0": "0.5", "1": "0.2", "2": "0.05"})
+        # the inch sheet keeps its saved values
+        page2 = core.create_page(self.doc, "ANSI B", "Landscape")
+        self.tb.set_template_variant(page2, style_="ansi", units="in")
+        self.tb.apply_defaults(page2, self.tb.load_defaults(asme=True, page=page2))
+        self.assertEqual(dict(page2.Template.EditableTexts)["tol_2"], "±.01")
 
     def test_ansi_zones_and_text_sizes(self):
         from DrawingKitTools import templates, textlayer
@@ -3890,7 +3922,7 @@ class TestTitleBlockDefaults(DocTest):
         self.assertIn("tol_1", dict(page.Template.EditableTexts))
         # ANSI: "TOLERANCES: SEE TABLE" instead of the .X lines
         page2 = core.create_page(self.doc, "ANSI C", "Landscape")
-        self.tb.set_template_variant(page2, style_="ansi")
+        self.tb.set_template_variant(page2, style_="ansi", units="in")
         tables.set_tolerance_table(page2, tables.iso2768("m"))
         self.assertTrue(page2.Template.Template.endswith("_ansitab.svg"))
         self.assertNotIn("tol_3", dict(page2.Template.EditableTexts))
@@ -3915,14 +3947,34 @@ class TestTitleBlockDefaults(DocTest):
         self.tb.save_user_defaults({self.tb.TOL_TABLE: d})
         self.assertEqual(self.tb.load_defaults(asme=False)[self.tb.TOL_TABLE]["angle_all"], "1°")
 
-    def test_saved_tolerance_table_goes_on_new_sheets(self):
-        from DrawingKitTools import tables
+    def test_saved_tolerance_table_goes_in_the_iso_block(self):
+        from DrawingKitTools import blocks, tables
         own = {"preset": "ACME STD-12", "linear": [["0", "2", "0.01"], ["2", "6", "0.02"]],
                "angular": []}
         self.tb.save_user_defaults({"units": "MM", self.tb.TOL_TABLE: own})
         self.assertEqual(self.tb.load_defaults(asme=False)[self.tb.TOL_TABLE]["preset"], "ACME STD-12")
-        page = core.create_page(self.doc, "A3", "Landscape")
-        self.assertEqual(tables.tolerance_data(page)["linear"], own["linear"])
+        page = core.create_page(self.doc, "A3", "Landscape", style=blocks.METRIC)
+        self.assertIsNone(tables.tolerance_table(page))
+        lin = self.tb.block_tolerance_data(page)["linear"]
+        self.assertEqual([r[2].lstrip("±") for r in lin[:2]], ["0.01", "0.02"])
+        # a block without rows for them: no table on the sheet by itself
+        for style in ("iso", "ansi"):
+            page = core.create_page(self.doc, "A3", "Landscape", style=style)
+            self.assertIsNone(tables.tolerance_table(page))
+
+    def test_saved_defaults_suit_the_sheet(self):
+        # blanks saved from a form don't blank DrawingKit's values; an ISO
+        # tolerance standard doesn't go on an ASME sheet, nor mm on inches
+        self.tb.save_user_defaults({"legal_owner_1": "ACME", "general_tolerances": "ISO 2768-f",
+                                    "units": "MM", "tol_1": "", "finish": ""})
+        v = self.tb.load_defaults(asme=True, unit="mm")
+        self.assertEqual((v["legal_owner_1"], v["general_tolerances"], v["tol_1"], v["finish"]),
+                         ("ACME", "ASME Y14.5-2018", "±0.2", "Ra 3.2"))
+        v = self.tb.load_defaults(asme=False, unit="mm")
+        self.assertEqual(v["general_tolerances"], "ISO 2768-f")
+        self.tb.save_user_defaults({"units": "MM", "tol_2": "±0.1"})
+        self.assertEqual(self.tb.load_defaults(asme=True, unit="in")["tol_2"], "±.01")
+        self.assertEqual(self.tb.load_defaults(asme=True, unit="mm")["tol_2"], "±0.1")
 
     def test_fields_in_order(self):
         page = core.create_page(self.doc, "A3", "Landscape")
@@ -4430,8 +4482,8 @@ class TestTitleBlockDesigns(DocTest):
         self.assertAlmostEqual(title[2] - title[0], 200.0, places=3)
         self.assertAlmostEqual(title[3] - title[1], 50.0, places=3)
         # a sheet with a size table on it switches to the block: the rows move in
-        tb.save_user_defaults({tb.TOL_TABLE: dict(tables.iso2768("m"), angle_all="1°")})
         page = core.create_page(self.doc, "A3", "Landscape")
+        tables.set_tolerance_table(page, dict(tables.iso2768("m"), angle_all="1°"))
         self.assertIsNotNone(tables.tolerance_table(page))
         self.assertTrue(tb.set_template_variant(page, style_="custom:Shop-block"))
         self.assertEqual(tb.page_style(page), "custom:Shop-block")
@@ -4452,9 +4504,9 @@ class TestTitleBlockDesigns(DocTest):
         with open(page.Template.Template, encoding="utf-8") as f:
             self.assertIn("GENERAL TOL.", f.read())
         self.assertEqual(dict(page.Template.EditableTexts)["drawing_number"], "D-77")
-        # and back to the ISO block: the table comes back on the sheet
+        # to the older ISO block: no table turns up on the sheet by itself
         self.assertTrue(tb.set_template_variant(page, style_="iso"))
-        self.assertIsNotNone(tables.tolerance_table(page))
+        self.assertIsNone(tables.tolerance_table(page))
         # a design too big for the sheet isn't used
         d["width"], d["name"] = 400.0, "Huge"
         b.save(d)
@@ -4650,8 +4702,8 @@ class TestTextLayer(DocTest):
     def test_general_tolerances_resolved(self):
         from DrawingKitTools import textlayer, titleblock as tb
         page = core.create_page(self.doc, "A3", "Landscape")
-        tb.set_template_variant(page, style_="ansi")
-        tb.set_fields(page, {"units": "INCHES", "tol_2": "±.01", "tol_3": "±.005",
+        tb.set_template_variant(page, style_="ansi", units="in")
+        tb.set_fields(page, {"units": "INCHES", "tol_1": "", "tol_4": "", "tol_2": "±.01", "tol_3": "±.005",
                              "tol_angle": "±0.5°", "part_material": "17-4 PH"})
         g = textlayer.general_tolerances(page)
         self.assertEqual(g["unit"], "in")
@@ -5855,9 +5907,10 @@ class TestMetricBlock(unittest.TestCase):
         self.assertEqual(prof["text"], "")                  # blank unless filled in
         fin = [c for c in d["cells"] if c["field"] == "finish"][0]
         self.assertEqual(fin["text"], "Ra 0.8")
-        self.assertIn(b.slug(b.METRIC_NAME), b.designs())
-        self.assertEqual(b.designs()[b.slug(b.METRIC_NAME)][2], "builtin")
-        self.assertIsNone(b.delete(b.slug(b.METRIC_NAME)))  # can't be deleted
+        self.assertIn(b.METRIC_KEY, b.designs())
+        self.assertEqual(b.designs()[b.METRIC_KEY][2], "builtin")
+        self.assertIsNone(b.delete(b.METRIC_KEY))  # can't be deleted
+        self.assertNotIn(b.METRIC_KEY, [k for k, _n in b.own_designs()])
         from DrawingKitTools import templates
         for size, orient in (("A4", "Portrait"), ("A3", "Landscape"), ("A0", "Landscape")):
             self.assertTrue(templates.fits(b.METRIC, size, orient))
@@ -5870,8 +5923,10 @@ class TestMetricBlock(unittest.TestCase):
             p.SetString(_titleblock.STYLE_PREF, "auto")
             want = "ansi" if standards.is_asme() else blocks.METRIC
             self.assertEqual(_REAL_STYLE(), want)
-            p.SetString(_titleblock.STYLE_PREF, "ISO")
-            self.assertEqual(_REAL_STYLE(), "iso")
+            p.SetString(_titleblock.STYLE_PREF, "ISO")       # DrawingKit's ISO block
+            self.assertEqual(_REAL_STYLE(), blocks.METRIC)
+            p.SetString(_titleblock.STYLE_PREF, "ANSI")
+            self.assertEqual(_REAL_STYLE(), "ansi")
         finally:
             p.SetString(_titleblock.STYLE_PREF, old)
 
@@ -5898,10 +5953,10 @@ class TestMetricBlock(unittest.TestCase):
             self.assertIsNone(tables.tolerance_table(page2))
         finally:
             os.remove(_NO_DEFAULTS)
-        # to the plain ISO block: the full table comes back on the sheet
+        # to the older plain ISO block: no table turns up on the sheet by itself
         self.assertTrue(_titleblock.set_template_variant(page, style_="iso"))
-        self.assertIsNotNone(tables.tolerance_table(page))
-        # and back: the rows go in the block again
+        self.assertIsNone(tables.tolerance_table(page))
+        # and back: the rows are in the block again
         self.assertTrue(_titleblock.set_template_variant(page, style_=blocks.METRIC))
         self.assertIsNone(tables.tolerance_table(page))
         self.assertEqual(dict(page.Template.EditableTexts)["tolsize_t2"], "±0.2")

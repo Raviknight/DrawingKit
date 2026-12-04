@@ -429,7 +429,7 @@ REQUIREMENTS = [("part_material", "material"), ("hardness", "hardness"),
                 ("surface_finish", "finish"), ("fillet_radii", "fillet radii"),
                 ("corner_radii", "corner radii"), ("draft_angle", "draft angle"),
                 ("edge_note", "edges"), ("surface_note", "surface texture")]
-GENERAL_FIELDS = ("general_tolerances", "units", "tol_1", "tol_2", "tol_3", "tol_4", "tol_angle")
+GENERAL_FIELDS = ("general_tolerances", "units", "tol_0", "tol_1", "tol_2", "tol_3", "tol_4", "tol_angle")
 
 
 def _dim_kind(dim):
@@ -484,7 +484,7 @@ def general_tolerances(page):
     t = _texts(page)
     out = {"unit": drawing_unit(page)}
     places = {}
-    for i in range(1, 5):
+    for i in range(0, 5):
         v = _num((t.get("tol_%d" % i) or "").replace("±", ""))
         if v:
             places[str(i)] = v.lstrip("+")

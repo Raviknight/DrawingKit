@@ -303,11 +303,10 @@ class SheetDialog(ui.Popover):
         self.add_row(self.size, self.land, self.port)
         # a company can have several title blocks: pick one per sheet
         from . import blocks, titleblock
-        own = sorted(((k, d["name"]) for k, (d, _p, _w) in blocks.designs().items()),
-                     key=lambda kv: kv[1].lower())
+        own = blocks.own_designs()
         self.block = None
         if own:
-            items = [(None, "Title block: default"), ("iso", "ISO"), ("ansi", "ANSI")]
+            items = [(None, "Title block: default"), (blocks.METRIC, "ISO"), ("ansi", "ASME")]
             items += [("custom:" + k, name) for k, name in own]
             self.block = ui.combo(items, SheetDialog.last_block, 200)
             self.block.setToolTip("Title block for this sheet (default: as set in the Title "
@@ -2516,17 +2515,17 @@ class TitleBlockDialog(QtWidgets.QDialog):
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Layout of this sheet:"))
         from . import blocks
-        own = sorted(((k, d["name"]) for k, (d, _p, _w) in blocks.designs().items()),
-                     key=lambda kv: kv[1].lower())
+        own = blocks.own_designs()
         self.layout_combo = QtWidgets.QComboBox()
-        for val, text in (("iso", "ISO"), ("iso_tol", "ISO + tolerance row"),
-                          ("ansi", "ANSI (tolerance block, checked by, size)")):
+        for val, text in ((blocks.METRIC, "ISO"), ("ansi", "ASME")):
             self.layout_combo.addItem(text, val)
         for k, name in own:
             self.layout_combo.addItem(name, "custom:" + k)
         cur = layout_key(page)
         if self.layout_combo.findData(cur) < 0:
-            self.layout_combo.addItem(cur.replace("custom:", "") + " (not found)", cur)
+            older = {"iso": "ISO, older layout", "iso_tol": "ISO + tolerance row, older layout"}
+            self.layout_combo.addItem(older.get(cur) or cur.replace("custom:", "") + " (not found)",
+                                      cur)
         self.layout_combo.setCurrentIndex(self.layout_combo.findData(cur))
         self.layout_combo.setToolTip("Swaps the title block at once, keeping what you typed")
         self.switch_to = None
@@ -2551,8 +2550,8 @@ class TitleBlockDialog(QtWidgets.QDialog):
         row.addSpacing(16)
         row.addWidget(QtWidgets.QLabel("New sheets:"))
         self.new_combo = QtWidgets.QComboBox()
-        for val, text in (("auto", "Auto (ANSI for ASME, else Metric tolerances)"),
-                          ("ISO", "ISO"), ("ANSI", "ANSI")):
+        for val, text in (("auto", "As the drawing standard (ISO or ASME)"),
+                          ("ISO", "ISO"), ("ANSI", "ASME")):
             self.new_combo.addItem(text, val)
         for k, name in own:
             self.new_combo.addItem(name, "custom:" + k)

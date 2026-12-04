@@ -77,7 +77,7 @@ def parse_name(path):
     """(size, orientation, first_angle) of a DrawingKit template file, or None."""
     import re
     m = re.match(r"DrawingKit_(.+?)_(Landscape|Portrait)_(1st|3rd)"
-                 r"(_tol|_ansi|_toltab|_ansitab|_c-[A-Za-z0-9-]+)?\.svg$",
+                 r"(_tol|_ansimmtab|_ansimm|_ansitab|_ansi|_toltab|_c-[A-Za-z0-9-]+)?\.svg$",
                  os.path.basename(path or ""))
     if not m:
         return None
@@ -91,13 +91,23 @@ def parse_name(path):
 def parse_style(path):
     """'iso', 'ansi' or 'custom:<design>' of a DrawingKit template file."""
     import re
-    m = re.search(r"_(1st|3rd)(_tol|_ansi|_toltab|_ansitab|_c-[A-Za-z0-9-]+)?\.svg$",
+    m = re.search(r"_(1st|3rd)(_tol|_ansimmtab|_ansimm|_ansitab|_ansi|_toltab|_c-[A-Za-z0-9-]+)?\.svg$",
                   os.path.basename(path or ""))
     if not m or not m.group(2):
         return "iso"
     if m.group(2).startswith("_c-"):
         return "custom:" + m.group(2)[3:]
     return "ansi" if m.group(2).startswith("_ansi") else "iso"
+
+
+def parse_units(path):
+    """'mm' or 'in' of a DrawingKit ASME template file, else None."""
+    name = os.path.basename(path or "")
+    if "_ansimm" in name:
+        return "mm"
+    if "_ansi" in name:
+        return "in"
+    return None
 
 
 def custom_design(style):
@@ -112,7 +122,7 @@ def fits(style, size, orientation):
     """Does that title block fit inside the sheet's frame?"""
     W, H = page_size(size, orientation)
     if style == "ansi":
-        return W - 30.0 >= ANSI_MIN_FRAME_W
+        return W - 30.0 >= ANSI_STACK_MIN_FRAME_W
     d = custom_design(style)
     if d is not None:
         return design_scale(d, W, H) is not None
@@ -296,9 +306,28 @@ ANSI_TOL_LINES_TABLE = [
     [(0, "", "surface_note_2", "")],
     [(0, "", "edge_note", "")],
 ]
+# ... on a sheet in millimetres (ASME Y14.5 metric: whole millimetres,
+# one and two places)
+ANSI_TOL_LINES_MM = [
+    [(0, "UNLESS OTHERWISE SPECIFIED:", None, "")],
+    [(0, "DIMENSIONS ARE IN", "units", "MILLIMETERS")],
+    [(0, "TOLERANCES:", None, "")],
+    [(2, "X", "tol_0", ""), (38, "X.X", "tol_1", "")],
+    [(2, "X.XX", "tol_2", "")],
+    [(2, "ANGLES", "tol_angle", "")],
+    [(0, "INTERPRET PER", "general_tolerances", "ASME Y14.5-2018")],
+    [(0, "", "surface_note", "")],
+    [(0, "", "surface_note_2", "")],
+    [(0, "", "edge_note", "")],
+]
+ANSI_TOL_LINES_MM_TABLE = [(line if line[0][2] != "units" else
+                            [(0, "DIMENSIONS ARE IN", "units", "MILLIMETERS")])
+                           for line in ANSI_TOL_LINES_TABLE]
+# narrower sheets: the tolerance block goes on top of the main block
+ANSI_STACK_MIN_FRAME_W = ANSI_MAIN_W + 10.0
 ANSI_FIELDS = (["legal_owner_1", "company_address", "title", "title_2", "sheet_size"]
                + [c[4] for c in ANSI_CELLS]
-               + [f for line in ANSI_TOL_LINES for _, _, f, _ in line if f])
+               + [f for line in ANSI_TOL_LINES + ANSI_TOL_LINES_MM for _, _, f, _ in line if f])
 
 
 def sheet_letter(size):
@@ -306,10 +335,31 @@ def sheet_letter(size):
     return size.replace("ANSI ", "")
 
 
-def _ansi_block(a, fx1, fy1, size, first_angle, tol_mode="places"):
-    """Write the ANSI title block, its bottom-right corner on (fx1, fy1)."""
-    x0, y0 = fx1 - ANSI_W, fy1 - ANSI_H
-    mx = x0 + ANSI_TOL_W                     # main block's left edge
+def ansi_stacked(W):
+    """Is the ASME block stacked (tolerance block on top) on a sheet W wide?"""
+    return W - 30.0 < ANSI_MIN_FRAME_W
+
+
+def ansi_box(W):
+    """(width, height) of the ASME title block on a sheet W mm wide."""
+    return (ANSI_MAIN_W, 2 * ANSI_H) if ansi_stacked(W) else (ANSI_W, ANSI_H)
+
+
+def _ansi_block(a, fx1, fy1, size, first_angle, tol_mode="places", units="in", stacked=False):
+    """Write the ANSI title block, its bottom-right corner on (fx1, fy1):
+    the tolerance block on the left of the main block, or on top of it
+    (``stacked``, for narrow sheets). ``units`` 'in' or 'mm': the
+    tolerance lines for that unit."""
+    if stacked:
+        mx, y0 = fx1 - ANSI_MAIN_W, fy1 - ANSI_H       # main block
+        x0, tw = mx, ANSI_MAIN_W                       # tolerance block, on top
+        t0, t1 = y0 - ANSI_H, y0
+        bw, bh = ANSI_MAIN_W, 2 * ANSI_H
+    else:
+        x0, y0 = fx1 - ANSI_W, fy1 - ANSI_H
+        mx, tw = x0 + ANSI_TOL_W, ANSI_TOL_W
+        t0, t1 = y0, fy1
+        bw, bh = ANSI_W, ANSI_H
     ys = [y0]
     for h in ANSI_ROWS:
         ys.append(ys[-1] + h)
@@ -323,8 +373,8 @@ def _ansi_block(a, fx1, fy1, size, first_angle, tol_mode="places"):
     a('<g id="title_block" style="fill:none;stroke:#000000;stroke-linecap:round;'
       'stroke-linejoin:round;stroke-width:0.35">')
     a('<rect id="title_block_frame" x="%g" y="%g" width="%g" height="%g" '
-      'style="stroke-width:0.7"/>' % (x0, y0, ANSI_W, ANSI_H))
-    lines = ["M %g,%g V %g" % (mx, y0, fy1)]
+      'style="stroke-width:0.7"/>' % (fx1 - bw, fy1 - bh, bw, bh))
+    lines = ["M %g,%g H %g" % (mx, y0, fx1)] if stacked else ["M %g,%g V %g" % (mx, y0, fy1)]
     for y in ys[1:-1]:
         lines.append("M %g,%g H %g" % (mx, y, fx1))
     for row, c0, *_ in ANSI_CELLS:
@@ -332,9 +382,9 @@ def _ansi_block(a, fx1, fy1, size, first_angle, tol_mode="places"):
             lines.append("M %g,%g V %g" % (mx + c0, ys[row], ys[row + 1]))
     lines.append("M %g,%g V %g" % (mx + 70, ys[3], ys[4]))
     # tolerance block: notes above, projection symbol and sheet size below
-    yb = fy1 - 14.0
-    lines.append("M %g,%g H %g" % (x0, yb, mx))
-    lines.append("M %g,%g V %g" % (mx - 18.0, yb, fy1))
+    yb = t1 - 14.0
+    lines.append("M %g,%g H %g" % (x0, yb, x0 + tw))
+    lines.append("M %g,%g V %g" % (x0 + tw - 18.0, yb, t1))
     a('<path d="%s"/>' % " ".join(lines))
     a('</g>')
     a('<g id="title_block_labels" style="font-size:%gpx;font-family:%s;'
@@ -343,9 +393,9 @@ def _ansi_block(a, fx1, fy1, size, first_angle, tol_mode="places"):
     a('<text x="%g" y="%g">TITLE</text>' % (mx + 1.0, ys[1] + lab_y))
     for row, c0, c1, label, *_ in ANSI_CELLS:
         a('<text x="%g" y="%g">%s</text>' % (mx + c0 + 1.0, ys[row] + lab_y, _esc(label)))
-    a('<text x="%g" y="%g">SIZE</text>' % (mx - 17.0, yb + lab_y))
+    a('<text x="%g" y="%g">SIZE</text>' % (x0 + tw - 17.0, yb + lab_y))
     a('<text x="%g" y="%g" style="text-anchor:middle">%s ANGLE PROJECTION</text>'
-      % (x0 + (ANSI_TOL_W - 18.0) / 2.0, fy1 - 1.0, "FIRST" if first_angle else "THIRD"))
+      % (x0 + (tw - 18.0) / 2.0, t1 - 1.0, "FIRST" if first_angle else "THIRD"))
     a('</g>')
     a('<g id="title_block_data_fields" style="font-family:%s;fill:#000000;stroke:none">' % _ff())
     cx = mx + ANSI_MAIN_W / 2.0
@@ -357,11 +407,15 @@ def _ansi_block(a, fx1, fy1, size, first_angle, tol_mode="places"):
         x = mx + (c0 + 1.5 if align == "start" else (c0 + c1) / 2.0)
         edit(x, ys[row] + 7.4, name, default, font, align, auto,
              bold=name in ("drawing_number", "revision_index"))
-    edit(mx - 9.0, fy1 - 3.0, "sheet_size", sheet_letter(size), 6.0, "middle", bold=True)
+    edit(x0 + tw - 9.0, t1 - 3.0, "sheet_size", sheet_letter(size), 6.0, "middle", bold=True)
     # tolerance lines
-    ty = y0 + 3.7
+    ty = t0 + 3.7
     fs = ANSI_SMALL
-    for line in (ANSI_TOL_LINES_TABLE if tol_mode == "table" else ANSI_TOL_LINES):
+    if units == "mm":
+        lines_ = ANSI_TOL_LINES_MM_TABLE if tol_mode == "table" else ANSI_TOL_LINES_MM
+    else:
+        lines_ = ANSI_TOL_LINES_TABLE if tol_mode == "table" else ANSI_TOL_LINES
+    for line in lines_:
         for dx, static, field, default in line:
             tx = x0 + 1.5 + dx
             if static:
@@ -370,15 +424,17 @@ def _ansi_block(a, fx1, fy1, size, first_angle, tol_mode="places"):
                   % (tx, ty, fs, weight, _esc(static)))
             if field:
                 off = {"": 0.0, ".X": 9.5, ".XX": 9.5, ".XXX": 9.5, ".XXXX": 9.5,
+                       "X": 9.5, "X.X": 9.5, "X.XX": 9.5,
                        "ANGLES": 11.5 * _wf() / 0.52}.get(
                     static, len(static) * fs * _wf() * 0.95 + 1.0)
                 edit(tx + off, ty, field, default, fs)
         ty += 3.3
     a('</g>')
-    a(projection_symbol(x0 + (ANSI_TOL_W - 18.0) / 2.0, yb + 5.6, first_angle, h=6.0))
+    a(projection_symbol(x0 + (tw - 18.0) / 2.0, yb + 5.6, first_angle, h=6.0))
 
 
-def make_svg(size, orientation, first_angle=True, tol_row=False, style="iso", tol_mode="places"):
+def make_svg(size, orientation, first_angle=True, tol_row=False, style="iso", tol_mode="places",
+             units="in"):
     """SVG text of a DrawingKit template (``tol_row``: with the row of
     units, tolerances and finish on top of the title block; ``style``
     'ansi': ASME Y14.1 style title block with a tolerance block;
@@ -417,8 +473,9 @@ def make_svg(size, orientation, first_angle=True, tol_row=False, style="iso", to
       'style="stroke-width:0.7"/>' % (fx0, fy0, fx1 - fx0, fy1 - fy0))
     cx, cy = (fx0 + fx1) / 2.0, (fy0 + fy1) / 2.0
     # centring marks (stopping at the frame where the title block reaches them)
-    tb_w = design["width"] if design else (ANSI_W if style == "ansi" else TB_W)
-    tb_hh = design["height"] if design else (ANSI_H if style == "ansi" else tb_h)
+    aw, ah = ansi_box(W)
+    tb_w = design["width"] if design else (aw if style == "ansi" else TB_W)
+    tb_hh = design["height"] if design else (ah if style == "ansi" else tb_h)
     bottom_in = fy1 if fx1 - tb_w <= cx + 1e-6 else fy1 - 5
     right_in = fx1 if fy1 - tb_hh <= cy + 1e-6 else fx1 - 5
     a('<path style="stroke-width:0.7" d="M %g,%g V %g M %g,%g V %g M %g,%g H %g M %g,%g H %g"/>'
@@ -448,7 +505,7 @@ def make_svg(size, orientation, first_angle=True, tol_row=False, style="iso", to
     a('</g>')
 
     if style == "ansi":
-        _ansi_block(a, fx1, fy1, size, first_angle, tol_mode)
+        _ansi_block(a, fx1, fy1, size, first_angle, tol_mode, units, ansi_stacked(W))
         a('</svg>')
         return "\n".join(out) + "\n"
     if design is not None:
@@ -499,12 +556,14 @@ def template_dir():
 
 
 def fits_ansi(size, orientation):
-    return page_size(size, orientation)[0] - 30.0 >= ANSI_MIN_FRAME_W
+    return page_size(size, orientation)[0] - 30.0 >= ANSI_STACK_MIN_FRAME_W
 
 
 def template_path(size, orientation, first_angle=True, out_dir=None, tol_row=False, style="iso",
-                  tol_mode="places"):
-    """Write (if changed) and return the path of a DrawingKit template."""
+                  tol_mode="places", units=None):
+    """Write (if changed) and return the path of a DrawingKit template.
+    ``units`` ('in' / 'mm', ASME block only): else the unit FreeCAD is set
+    to."""
     out_dir = out_dir or template_dir()
     os.makedirs(out_dir, exist_ok=True)
     if style != "iso" and not fits(style, size, orientation):
@@ -514,13 +573,18 @@ def template_path(size, orientation, first_angle=True, out_dir=None, tol_row=Fal
         suffix = "_c-" + blocks.slug(style[7:])
         tol_row = False
     else:
-        suffix = "_ansi" if style == "ansi" else ("_tol" if tol_row else "")
+        if style == "ansi" and units is None:
+            from . import textlayer
+            units = textlayer.values_unit()
+        suffix = ("_ansimm" if units == "mm" else "_ansi") if style == "ansi" else \
+            ("_tol" if tol_row else "")
         if suffix and tol_mode == "table":
             suffix += "tab"
     name = "DrawingKit_%s_%s_%s%s.svg" % (size.replace(" ", ""), orientation,
                                       "1st" if first_angle else "3rd", suffix)
     path = os.path.join(out_dir, name)
-    text = make_svg(size, orientation, first_angle, tol_row and style != "ansi", style, tol_mode)
+    text = make_svg(size, orientation, first_angle, tol_row and style != "ansi", style, tol_mode,
+                    units or "in")
     try:
         with open(path, encoding="utf-8") as f:
             if f.read() == text:

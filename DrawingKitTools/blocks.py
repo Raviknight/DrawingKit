@@ -986,7 +986,10 @@ def preset_blank():
     return new_design("Blank", 180.0, 40.0)
 
 
-METRIC_NAME = "Metric tolerances"
+# DrawingKit's ISO block (it was called "Metric tolerances": the key stays,
+# so sheets made with it keep it)
+METRIC_NAME = "DrawingKit ISO"
+METRIC_KEY = "metric-tolerances"
 METRIC_ROWS = 5                  # four size ranges and the angles
 
 
@@ -1033,13 +1036,12 @@ def preset_metric():
 
 # ready-made designs that come with DrawingKit (a saved one of the same
 # name, yours or the company's, takes over)
-BUILTIN = {slug(METRIC_NAME): preset_metric}
-METRIC = "custom:" + slug(METRIC_NAME)
+BUILTIN = {METRIC_KEY: preset_metric}
+METRIC = "custom:" + METRIC_KEY
 
 
-PRESETS = [("Blank 180 x 40", preset_blank), ("Copy of DrawingKit ISO", preset_iso),
+PRESETS = [("Blank 180 x 40", preset_blank), ("Copy of DrawingKit ISO", preset_metric),
            ("Copy of DrawingKit ASME", preset_asme),
-           ("Metric tolerances (DrawingKit's)", preset_metric),
            ("Tolerances by size + logo", preset_size_table),
            ("Notes + inch tolerances", preset_notes)]
 
@@ -1056,6 +1058,13 @@ def company_dir():
     from . import titleblock
     f = titleblock.company_file()
     return os.path.join(os.path.dirname(os.path.abspath(f)), "TitleBlocks") if f else ""
+
+
+def own_designs():
+    """[(key, name)] of the title blocks made with the designer (yours and
+    the company's), by name; DrawingKit's own ISO block is left out."""
+    return sorted(((k, d["name"]) for k, (d, _p, w) in designs().items()
+                   if w != "builtin" and k != METRIC_KEY), key=lambda kv: kv[1].lower())
 
 
 def designs():
