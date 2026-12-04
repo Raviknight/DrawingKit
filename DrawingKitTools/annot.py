@@ -281,6 +281,11 @@ def anchor_page(sym):
         if off.y >= 0:
             return (x, b[3]), (0, 1)
         return (x, b[1]), (0, -1)
+    if kind == "symbol" and link is not None:
+        # the middle of the symbol it is beside (an inspection number)
+        b = body_box(link)
+        if b:
+            return ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0), sdir
     if kind == "dim" and link is not None:
         p0, p1, (ux, uy) = dimension_ends(link)
         if int(round(a.x)) == 0:
@@ -982,6 +987,9 @@ def render(sym):
                     box = spot
             draw_flag(sk, box, text)
             fields = ["flag"]
+        elif kind == "balloon":
+            from . import inspection
+            inspection.render(sk, sym, box)
         elif kind == "tag":
             sk.text(box[0], box[1], p.get("label", ""), size=2.5)
             if math.hypot(off.x, off.y) > 8.0 * sk.k:
@@ -1154,7 +1162,7 @@ def _new(page, kind, label, params, anchor_kind, link, anchor, offset, avoid=Non
         "holetable": "HoleTable", "revtable": "RevisionTable", "note": "Note",
         "ordinate": "Ordinate", "surface": "SurfaceFinish", "weld": "Weld",
         "bom": "PartsList", "hatch": "PartHatch", "toltable": "GeneralTolerances", "table": "Table",
-        "flag": "SpecialCharacteristic"}[kind])
+        "flag": "SpecialCharacteristic", "balloon": "Inspection"}[kind])
     page.addView(sym)
     sym.ScaleType = "Custom"
     sym.Scale = 1.0
@@ -1583,8 +1591,8 @@ def dragged(sym):
     if abs(dx) < 1e-6 and abs(dy) < 1e-6:
         return False
     p = _params(sym)
-    if getattr(sym, KIND, "") == "flag" and p.get("beside", True) and \
-            getattr(sym, ANCHOR_KIND, "free") == "dimlabel":
+    if getattr(sym, KIND, "") in ("flag", "balloon") and p.get("beside", True) and \
+            getattr(sym, ANCHOR_KIND, "free") in ("dimlabel", "symbol"):
         # dragged off its place after the value: it stays where it was put
         (ax, ay), _ = anchor_page(sym)
         p["beside"] = False

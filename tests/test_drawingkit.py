@@ -4563,6 +4563,116 @@ class TestTitleBlockDesigns(DocTest):
         self.assertTrue(fonts._font_files())                 # FreeCAD carries it
 
 
+class TestInspectionNumbers(DocTest):
+    def _sheet(self):
+        from DrawingKitTools import annot, smartdim
+        page = core.create_page(self.doc, "A3", "Landscape")
+        g = core.add_standard_views(page, [self.box])
+        self.doc.recompute()
+        v = g.Anchor
+        ents = smartdim.entities(v)
+        lines = [e for e in ents if e.kind == "line"]
+        top = max(lines, key=lambda e: e.pts[0][1] + e.pts[1][1])
+        d1 = smartdim.add_dimension(page, v, [top], (0, top.pts[0][1] + 15.0 / core.view_scale(v)))
+        note = annot.add_note(page, (80, 60), ["NOTES:", "1. BREAK SHARP EDGES.", "2. DEBURR."])
+        self.doc.recompute()
+        return page, v, d1, note
+
+    def test_number_follow_and_report(self):
+        import csv
+        import tempfile
+        from DrawingKitTools import annot, inspection, textlayer, smartdim
+        page, v, d1, note = self._sheet()
+        added, _c, _r = inspection.number([page])
+        self.assertGreaterEqual(added, 3)                     # the dimension and two note lines
+        nums = inspection.numbers_by_source(page)
+        self.assertEqual(sorted(nums.values()), list(range(1, len(nums) + 1)))
+        self.assertIn(d1.Name, nums)
+        self.assertIn(note.Name + "#2", nums)
+        self.assertIn(note.Name + "#3", nums)
+        self.assertNotIn(note.Name + "#1", nums)              # the NOTES: heading
+        b = [x for x in inspection.balloons(page) if inspection.source_of(x) == d1.Name][0]
+        self.assertIn(">%d<" % nums[d1.Name], b.Symbol)
+        # beside the dimension's value, and following it
+        from DrawingKitTools import clearance
+        text = clearance.dimension_label_box(d1)
+        body = annot.body_box(b)
+        gap = max(body[0] - text[2], text[0] - body[2], body[1] - text[3], text[1] - body[3])
+        self.assertLess(gap, 3.0)                             # right by the value
+        x = float(b.X)
+        d1.X = float(d1.X) + 10.0
+        annot.refresh_page(page)
+        self.assertAlmostEqual(float(b.X) - x, 10.0, places=3)
+        # note line numbers sit left of the note
+        nb = annot.body_box(note)
+        for bb in inspection.balloons(page):
+            if inspection.source_of(bb).startswith(note.Name):
+                self.assertLess(annot.body_box(bb)[2], nb[0])
+        # again: nothing new; a new dimension gets the next number
+        self.assertEqual(inspection.number([page])[0], 0)
+        ents = smartdim.entities(v)
+        side = max((e for e in ents if e.kind == "line"),
+                   key=lambda e: e.pts[0][0] + e.pts[1][0])
+        d2 = smartdim.add_dimension(page, v, [side], (side.pts[0][0] + 15.0 / core.view_scale(v), 0))
+        self.doc.recompute()
+        n = max(nums.values())
+        self.assertEqual(inspection.number([page])[0], 1)
+        self.assertEqual(inspection.numbers_by_source(page)[d2.Name], n + 1)
+        # characteristics carry the numbers
+        items = {it["source"]: it for it in textlayer.characteristics(page)}
+        self.assertEqual(items[d2.Name]["balloon"], n + 1)
+        # the report: one row per number, limits from the general tolerance
+        path, rows = inspection.write_report(self.doc, os.path.join(tempfile.mkdtemp(), "r.csv"))
+        self.assertEqual(rows, n + 1)
+        with open(path, encoding="utf-8-sig") as f:
+            data = list(csv.DictReader(f))
+        self.assertEqual([int(r["No."]) for r in data], list(range(1, n + 2)))
+        r = [r for r in data if r["Type"] == "length"][0]
+        self.assertTrue(r["Min"] and r["Max"])
+        self.assertLess(float(r["Min"]), float(r["Nominal"]))
+        self.assertGreater(float(r["Max"]), float(r["Nominal"]))
+        # renumber: reading order from 1; deleting a dimension takes its number away
+        self.doc.removeObject(d1.Name)
+        self.doc.recompute()
+        added, changed, removed = inspection.number([page], renumber=True)
+        self.assertEqual(removed, 1)
+        self.assertEqual(sorted(inspection.numbers_by_source(page).values()), list(range(1, n + 1)))
+        self.assertEqual(inspection.remove([page]), n)
+        self.assertEqual(inspection.balloons(page), [])
+
+    def test_one_number_per_note_requirement(self):
+        from DrawingKitTools import inspection
+        def note(src, text):
+            return {"kind": "note", "source": src, "text": text}
+        items = [note("N#1", "6X FLUTE R.100, .070 DEEP,"), note("N#2", "LEAD 12.0"),
+                 note("L#2", "1. BREAK EDGES"), note("L#3", "2. AGE TO H1150 PER"),
+                 note("L#4", "AMS 2759/3."), note("L#5", "3. DEBURR."),
+                 note("C", "SECTION A-A"), {"kind": "length", "source": "D", "text": "10"},
+                 {"kind": "length", "source": "E", "text": "10", "duplicate_of": "D"}]
+        got = [(it["source"], it["text"]) for it in inspection._wanted(items)]
+        self.assertEqual(got, [("N#1", "6X FLUTE R.100, .070 DEEP, LEAD 12.0"),
+                               ("L#2", "1. BREAK EDGES"),
+                               ("L#3", "2. AGE TO H1150 PER AMS 2759/3."),
+                               ("L#5", "3. DEBURR."), ("D", "10")])
+        self.assertEqual(items[0]["text"], "6X FLUTE R.100, .070 DEEP,")   # not changed
+
+    def test_limits_of(self):
+        from DrawingKitTools import inspection
+        self.assertEqual(inspection.limits_of({"nominal_value": 10.0, "places": 1,
+                                               "upper_tol": "0.2", "lower_tol": "-0.2"})[2:],
+                         ("9.8", "10.2"))
+        self.assertEqual(inspection.limits_of({"nominal_value": 0.5, "places": 3,
+                                               "upper_tol": "+.002", "lower_tol": "-.001"})[2:],
+                         ("0.499", "0.502"))
+        self.assertEqual(inspection.limits_of({"nominal_value": 20.0, "places": 0,
+                                               "tolerance_type": "general",
+                                               "general_tol": "±0.2"})[2:], ("19.8", "20.2"))
+        self.assertEqual(inspection.limits_of({"limits": ["10.02", "9.98"]})[2:],
+                         ("9.98", "10.02"))
+        self.assertEqual(inspection.limits_of({"nominal_value": 5.0, "tolerance_type": "basic",
+                                               "upper_tol": None})[2:], ("", ""))
+
+
 class TestTextLayer(DocTest):
     """Real text over TechDraw's outlined PDF, and the characteristics list."""
 

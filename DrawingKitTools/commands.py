@@ -3618,6 +3618,80 @@ def _flag_text(sym):
     return annot._values(sym).get("flag", annot._params(sym).get("text", ""))
 
 
+class InspectionNumbers:
+    def GetResources(self):
+        return {"Pixmap": icon("DrawingKit_Inspection.svg"),
+                "MenuText": "Inspection numbers",
+                "ToolTip": "Numbers every characteristic an inspector checks (dimensions, hole "
+                           "callouts, chamfers, note lines, GD&T frames, surface symbols, "
+                           "material and finish in the title block) with a number in a circle "
+                           "beside it, top-left to bottom-right and on through the sheets. "
+                           "Numbers follow what they number; new ones get the next free "
+                           "number. Select dimensions or symbols to number just those. Also "
+                           "renumbers, removes, and saves the inspection report (CSV for Excel: "
+                           "nominal, tolerance, min, max, and columns to fill in)."}
+
+    def IsActive(self):
+        return App.ActiveDocument is not None and bool(pages(App.ActiveDocument))
+
+    def Activated(self):
+        from . import inspection
+        doc = App.ActiveDocument
+        picked = [o for o in Gui.Selection.getSelection()
+                  if o.isDerivedFrom("TechDraw::DrawViewDimension") or
+                  getattr(o, "DrawingKitAnnot", "") in ("frame", "surface", "flag", "note")]
+        if picked:
+            sheets = []
+            for o in picked:
+                pg = parent_page(o)
+                if pg is not None and pg not in sheets:
+                    sheets.append(pg)
+            names = set(o.Name for o in picked)
+            added, _c, _r = run_in_transaction(
+                doc, "DrawingKit inspection numbers",
+                lambda: inspection.number(sheets, only=names))
+            doc.recompute()
+            say("%d inspection number(s) added" % added)
+            return
+        page = target_page()
+        if page is None:
+            warn("Open the page (or select dimensions) first.")
+            return
+        has = bool(inspection.all_balloons(doc))
+        pop = ui.Popover("Inspection numbers")
+        choices = [("sheet", "Number this sheet"), ("all", "Number every sheet")]
+        if has:
+            choices += [("renumber", "Renumber in reading order (every sheet)"),
+                        ("report", "Save the inspection report (CSV)"),
+                        ("remove", "Remove the numbers from this sheet")]
+        how = ui.combo(choices, "sheet", 280)
+        pop.add_row(how, stretch=True)
+        if not pop.run():
+            return
+        what = how.currentData()
+        all_pages = pages(doc)
+        if what == "report":
+            try:
+                path, n = inspection.write_report(doc)
+            except OSError as e:
+                warn("Couldn't save the inspection report: %s" % e)
+                return
+            say("Inspection report with %d characteristic(s): %s" % (n, path))
+            return
+        if what == "remove":
+            n = run_in_transaction(doc, "DrawingKit inspection numbers",
+                                   lambda: inspection.remove([page]))
+            doc.recompute()
+            say("%d inspection number(s) removed" % n)
+            return
+        sheets = [page] if what == "sheet" else all_pages
+        added, changed, removed = run_in_transaction(
+            doc, "DrawingKit inspection numbers",
+            lambda: inspection.number(sheets, renumber=(what == "renumber")))
+        doc.recompute()
+        say("Inspection numbers: %d added, %d renumbered, %d removed" % (added, changed, removed))
+
+
 class SmartDimension:
     def GetResources(self):
         return {"Pixmap": icon("DrawingKit_Dimension.svg"),
@@ -4819,6 +4893,7 @@ COMMANDS = [
     ("DrawingKit_ToleranceFrame", ToleranceFrame()),
     ("DrawingKit_Note", Note()),
     ("DrawingKit_Flag", SpecialCharacteristic()),
+    ("DrawingKit_Inspection", InspectionNumbers()),
     ("DrawingKit_Phantom", AlternatePosition()),
     ("DrawingKit_Shaded", ShadedView()),
     ("DrawingKit_TextStyle", TextStyle()),
@@ -4907,7 +4982,8 @@ COMMAND_GROUPS = [
                                "DrawingKit_HoleCallout", "DrawingKit_Chamfer"]),
     ("DrawingKit annotation", ["DrawingKit_SurfaceFinish", "DrawingKit_Weld",
                                "DrawingKit_Datum", "DrawingKit_DatumTarget",
-                               "DrawingKit_ToleranceFrame", "DrawingKit_Flag", "DrawingKit_Note",
+                               "DrawingKit_ToleranceFrame", "DrawingKit_Flag", "DrawingKit_Inspection",
+                               "DrawingKit_Note",
                                "DrawingKit_TextStyle", "DrawingKit_LineWeights"]),
     ("DrawingKit tables", ["DrawingKit_PartsList", "DrawingKit_Balloon",
                            "DrawingKit_HoleTable", "DrawingKit_Table",

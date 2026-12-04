@@ -752,6 +752,15 @@ def characteristics(page):
                 it["duplicate_of_no"] = first[key]["no"]
             else:
                 first.setdefault(key, it)
+    # the inspection numbers on the sheet, if it has them
+    try:
+        from . import inspection
+        nums = inspection.numbers_by_source(page)
+    except Exception:
+        nums = {}
+    for it in items:
+        if it["source"] in nums:
+            it["balloon"] = nums[it["source"]]
     return items
 
 
