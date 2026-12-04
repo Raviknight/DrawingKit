@@ -2425,6 +2425,79 @@ class TestEditDimension(DocTest):
             units.SetInt("UserSchema", old_units)
             standards.set_setting(old_std)
 
+    def test_dual_dimensions(self):
+        from DrawingKitTools import standards, textlayer
+        d = self.dim
+        page = self.dims.page_of(d)
+        raw = float(d.getRawValue())
+        old_std = standards.setting()
+        standards.set_setting("ISO")
+        try:
+            self.dims.set_dimension(d, decimals=2)
+            self.dims.set_dual(page, "on")
+            self.dims.refresh_dual(page)
+            self.assertEqual(d.FormatSpec, "%.2f [%.3f]" % (raw, raw / 25.4))
+            self.assertFalse(self.dims.style_value(d))           # written once, stays
+            rec = textlayer.dimension_record(d)
+            self.assertEqual((rec["value_text"], rec["dual"]), ("%.2f" % raw, "%.3f" % (raw / 25.4)))
+            self.assertEqual(self.dims.read_dimension(d)["decimals"], 2)
+            # a ± tolerance converted too, the dual value after the first one's
+            self.dims.set_dimension(d, decimals=2, tol="symmetric", upper=0.05)
+            self.assertEqual(d.FormatSpec, "%.2f ± 0.05 [%.3f ± 0.002]" % (raw, raw / 25.4))
+            self.assertEqual(textlayer.printed_text(d), "%.2f [%.3f]" % (raw, raw / 25.4))
+            self.assertEqual(textlayer.dimension_record(d)["type"], "bilateral")
+            # stacked + / - tolerances
+            self.dims.set_dimension(d, decimals=2, tol="deviation", upper=0.1, lower=0.05)
+            self.assertEqual(d.FormatSpecOverTolerance, "+0.10 [+0.004]")
+            self.assertEqual(d.FormatSpecUnderTolerance, "-0.05 [-0.002]")
+            self.assertEqual(textlayer.dimension_record(d)["upper"], "+0.10")
+            s = self.dims.read_dimension(d)
+            self.assertEqual((s["tol"], s["decimals"]), ("deviation", 2))
+            # limits: each line
+            self.dims.set_dimension(d, decimals=2, tol="limits", upper=0.1, lower=0.1)
+            self.assertEqual(d.FormatSpecOverTolerance,
+                             "%.2f [%.3f]" % (raw + 0.1, (raw + 0.1) / 25.4))
+            self.assertEqual(self.dims.refresh_limits(page), 0)
+            self.assertEqual(self.dims.read_dimension(d)["after"], "")
+            self.assertEqual(textlayer.dimension_record(d)["limits"],
+                             ["%.2f" % (raw + 0.1), "%.2f" % (raw - 0.1)])
+            # this one off, the sheet still on
+            self.dims.set_dimension(d, decimals=2, tol="deviation", upper=0.1, lower=0.05)
+            self.dims.set_dual(d, "off")
+            self.dims.refresh_dual(page)
+            self.assertFalse(d.Arbitrary)
+            self.assertEqual(d.FormatSpec, "%.2f")
+            self.assertEqual(d.FormatSpecOverTolerance, "+0.10")
+            # back on with the sheet; then the sheet off
+            self.dims.set_dual(d, "")
+            self.dims.refresh_dual(page)
+            self.assertIn("[", d.FormatSpec)
+            self.dims.set_dual(page, "")
+            self.dims.refresh_dual(page)
+            self.assertEqual((d.FormatSpec, d.Arbitrary), ("%.2f", False))
+            self.assertEqual(d.FormatSpecUnderTolerance, "-0.05")
+        finally:
+            standards.set_setting(old_std)
+
+    def test_dual_on_an_asme_inch_sheet(self):
+        from DrawingKitTools import standards
+        d = self.dim
+        page = self.dims.page_of(d)
+        raw = float(d.getRawValue())
+        units = App.ParamGet("User parameter:BaseApp/Preferences/Units")
+        old_units, old_std = units.GetInt("UserSchema", 0), standards.setting()
+        units.SetInt("UserSchema", 3)
+        standards.set_setting("ASME")
+        try:
+            self.dims.set_dual(page, "on")
+            self.dims.set_dimension(d, decimals=3, tol="symmetric", upper=0.005)
+            v = "%.3f" % (raw / 25.4)
+            v = v[1:] if v.startswith("0.") else v
+            self.assertEqual(d.FormatSpec, "%s ± .005 [%.2f ± 0.13]" % (v, raw))
+        finally:
+            units.SetInt("UserSchema", old_units)
+            standards.set_setting(old_std)
+
     def test_fits_with_both_limits_on_one_side(self):
         d = self.dim
         # p6: both above the size

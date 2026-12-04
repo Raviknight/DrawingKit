@@ -51,7 +51,7 @@ def read_dimension(dim):
     """Current settings of a dimension as a plain dict."""
     spec = value_spec(dim) or "%.2w"
     if is_limits(dim):
-        over_text = dim.FormatSpecOverTolerance or ""
+        over_text = strip_dual(dim.FormatSpecOverTolerance or "")
         m_ = re.match(r"\s*[-+]?\d*(?:\.(\d+))?°?", over_text)
         return {"before": spec.strip(), "after": over_text[m_.end():] if m_ else "",
                 "decimals": len(m_.group(1)) if m_ and m_.group(1) else 0,
@@ -141,7 +141,7 @@ def _set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, 
             if nominal is None:
                 nominal = shown_value(dim)
         dp = int(decimals)
-        hi, lo = _limits(dim, nominal, upper, lower, dp, after.rstrip())
+        hi, lo = limit_texts(dim, nominal, upper, lower, dp, after.rstrip())
         prefix = before.strip()
         from . import standards
         if dim.Type == "Diameter" and not any(s in prefix for s in standards.DIAMETER_SIGNS):
@@ -155,8 +155,8 @@ def _set_dimension(dim, before="", after="", decimals=2, tol="none", upper=0.0, 
         dim.OverTolerance = float(upper)
         dim.UnderTolerance = -float(lower)
         dim.ArbitraryTolerances = True
-        dim.FormatSpecOverTolerance = nz(hi)
-        dim.FormatSpecUnderTolerance = nz(lo)
+        dim.FormatSpecOverTolerance = hi
+        dim.FormatSpecUnderTolerance = lo
         return dim
     _set_nominal(dim, None)
     num = "%%.%df" % int(decimals)
@@ -267,7 +267,12 @@ def equal_tolerance_text(dim):
 def strip_equal_tolerance(dim, text):
     """A written-out value without the ± tolerance written in with it."""
     if getattr(dim, FORMAT_PROP, "") and EQUAL_SIGN in (text or ""):
-        return text.split(EQUAL_SIGN, 1)[0]
+        head, rest = text.split(EQUAL_SIGN, 1)
+        m = re.search(r"\s\[[^\[\]]*\]", rest)
+        if m:                         # the dual value: '25.40 [1.000 ± .002]'
+            return head + " [" + m.group(0).strip()[1:-1].split(EQUAL_SIGN)[0] + "]" + \
+                rest[m.end():]
+        return head
     return text
 
 
@@ -328,20 +333,22 @@ def style_value(dim, value=None):
     it changed."""
     if _is_angle(dim):
         return False
+    dual_on = dual(dim)
+    changed_tol = _dual_deviations(dim, dual_on)
     own = FORMAT_PROP in dim.PropertiesList and bool(getattr(dim, FORMAT_PROP, ""))
-    if own and dim.Arbitrary and not written_out(strip_equal_tolerance(dim, dim.FormatSpec),
-                                                 getattr(dim, FORMAT_PROP)):
+    if own and dim.Arbitrary and not written_out(
+            strip_dual(strip_equal_tolerance(dim, dim.FormatSpec)), getattr(dim, FORMAT_PROP)):
         # typed over by hand: the text is the user's now
         setattr(dim, FORMAT_PROP, "")
         return True
     if not own and (dim.Arbitrary or is_limits(dim)):
-        return False
+        return changed_tol
     spec = value_spec(dim)
     if "%" not in spec:
-        return False
-    if not no_leading_zero():
+        return changed_tol
+    if not no_leading_zero() and not dual_on:
         if not own:
-            return False
+            return changed_tol
         dim.Arbitrary = False
         dim.FormatSpec = spec
         setattr(dim, FORMAT_PROP, "")
@@ -350,18 +357,30 @@ def style_value(dim, value=None):
     if value is None:
         value = _measured(dim)
         if value is None:
-            return False          # not measured yet: '.000' would be wrong
-    value = float(value) / 25.4
-    text = drop_leading_zero(textlayer._fmt(spec, value))
-    if not own and text == textlayer._fmt(spec, value):
-        return False              # nothing to drop: TechDraw writes it as it is
-    text += equal_tolerance_text(dim)
+            return changed_tol    # not measured yet: '.000' would be wrong
+    inch = no_leading_zero() or textlayer.values_unit() == "in"
+    value = float(value) / (25.4 if inch else 1.0)
+    nz = drop_leading_zero if no_leading_zero() else (lambda t: t)
+    if dual_on:
+        m = _TOKEN.search(spec)
+        dp = _places(spec)
+        tol = equal_tolerance_text(dim)
+        sec_tol = ""
+        if tol:
+            sec_tol = EQUAL_SIGN + secondary_text(abs(_mm(dim.OverTolerance)), dp)
+        text = spec[:m.start()] + nz(textlayer._fmt(spec[m.start():m.end()], value)) + tol + \
+            " [" + secondary_text(value, dp) + sec_tol + "]" + spec[m.end():]
+    else:
+        text = nz(textlayer._fmt(spec, value))
+        if not own and text == textlayer._fmt(spec, value):
+            return changed_tol    # nothing to drop: TechDraw writes it as it is
+        text += equal_tolerance_text(dim)
     if FORMAT_PROP not in dim.PropertiesList:
         dim.addProperty("App::PropertyString", FORMAT_PROP, "DrawingKit",
                         "Format of the value DrawingKit writes out (ASME inch: no "
-                        "leading zero)")
+                        "leading zero; dual dimensions)")
         dim.setEditorMode(FORMAT_PROP, 2)
-    changed = False
+    changed = changed_tol
     if getattr(dim, FORMAT_PROP) != spec:
         setattr(dim, FORMAT_PROP, spec)
         changed = True
@@ -388,6 +407,117 @@ def refresh_values(doc_or_page):
     return n
 
 
+# ---------------------------------------------------------------------------
+# Dual dimensions: the value in the other unit too, in brackets
+# ---------------------------------------------------------------------------
+DUAL_PROP = "DrawingKitDual"     # page: 'on' or ''; dimension: 'on', 'off' or '' (as the page)
+_DUAL = re.compile(r"\s\[[^\[\]]*\]")
+
+
+def page_of(dim):
+    for o in getattr(dim, "InList", []) or []:
+        try:
+            if o.isDerivedFrom("TechDraw::DrawPage"):
+                return o
+        except Exception:
+            continue
+    return None
+
+
+def dual(dim):
+    """True if the dimension shows its value in the other unit as well
+    ('25.40 [1.000]'): its own setting, else its sheet's. Never angles."""
+    if _is_angle(dim):
+        return False
+    own = getattr(dim, DUAL_PROP, "") if DUAL_PROP in dim.PropertiesList else ""
+    if own in ("on", "off"):
+        return own == "on"
+    page = page_of(dim)
+    return page is not None and getattr(page, DUAL_PROP, "") == "on"
+
+
+def set_dual(obj, value):
+    """Dual dimensions on a sheet ('on' / '') or on one dimension ('on',
+    'off', or '' to go with its sheet). Write the values again after it
+    (refresh_dual)."""
+    if DUAL_PROP not in obj.PropertiesList:
+        obj.addProperty("App::PropertyString", DUAL_PROP, "DrawingKit",
+                        "Dual dimensions: the value in the other unit too, in brackets")
+        obj.setEditorMode(DUAL_PROP, 2)
+    setattr(obj, DUAL_PROP, value or "")
+
+
+def refresh_dual(page):
+    """Write every dimension of the sheet again after a dual change."""
+    return refresh_values(page) + refresh_limits(page)
+
+
+def strip_dual(text):
+    """Text without its bracketed dual value."""
+    return _DUAL.sub("", text or "")
+
+
+def secondary_unit():
+    from . import textlayer
+    return "mm" if textlayer.values_unit() == "in" else "in"
+
+
+def _places(spec):
+    m = _TOKEN.search(spec or "")
+    return int(m.group(2)) if m and m.group(2) else 2
+
+
+def secondary_text(v, dp, sign=False):
+    """``v`` (in the sheet's unit, written with ``dp`` places) in the other
+    unit: millimetres with one place fewer, inches with one more (25.40 mm
+    is 1.000 in); inches on an ASME sheet without the leading zero."""
+    from . import standards
+    if secondary_unit() == "mm":
+        t = "%+.*f" % (max(dp - 1, 0), v * 25.4) if sign else "%.*f" % (max(dp - 1, 0), v * 25.4)
+        return t
+    t = "%+.*f" % (max(dp + 1, 2), v / 25.4) if sign else "%.*f" % (max(dp + 1, 2), v / 25.4)
+    return drop_leading_zero(t) if standards.is_asme() else t
+
+
+def limit_texts(dim, nominal, upper, lower, dp, after=""):
+    """The two lines of a limit dimension, as printed: no leading zero on
+    an ASME inch sheet, the dual value after each."""
+    hi, lo = _limits(dim, nominal, upper, lower, dp, after)
+    if no_leading_zero():
+        hi, lo = drop_leading_zero(hi), drop_leading_zero(lo)
+    if dual(dim):
+        hi += " [%s]" % secondary_text(nominal + float(upper), dp)
+        lo += " [%s]" % secondary_text(nominal - float(lower), dp)
+    return hi, lo
+
+
+def _dual_deviations(dim, on):
+    """The stacked + / - tolerances written by DrawingKit, with or without
+    their dual value after them. True if they changed."""
+    try:
+        if not dim.ArbitraryTolerances or dim.EqualTolerance or is_limits(dim) or \
+                dim.TheoreticalExact:
+            return False
+        over, under = _mm(dim.OverTolerance), _mm(dim.UnderTolerance)
+        if abs(over) < 1e-12 and abs(under) < 1e-12:
+            return False
+        dp = _places(value_spec(dim))
+        nz = drop_leading_zero if no_leading_zero() else (lambda t: t)
+        changed = False
+        for prop, v in (("FormatSpecOverTolerance", over), ("FormatSpecUnderTolerance", under)):
+            cur = getattr(dim, prop) or ""
+            plain = nz("%+.*f" % (dp, v))
+            if strip_dual(cur) != plain:
+                continue              # typed by hand: left alone
+            want = plain + (" [%s]" % secondary_text(v, dp, sign=True) if on else "")
+            if cur != want:
+                setattr(dim, prop, want)
+                changed = True
+        return changed
+    except Exception:
+        return False
+
+
 def refresh_limits(page):
     """Write the limits of the page's limit dimensions again from what they
     measure now (the model may have changed). Returns how many changed."""
@@ -398,10 +528,8 @@ def refresh_limits(page):
                 continue
             s = read_dimension(d)
             nominal = stored_nominal(d)
-            hi, lo = _limits(d, shown_value(d) if nominal is None else nominal,
-                             s["upper"], s["lower"], s["decimals"], s["after"])
-            if no_leading_zero():
-                hi, lo = drop_leading_zero(hi), drop_leading_zero(lo)
+            hi, lo = limit_texts(d, shown_value(d) if nominal is None else nominal,
+                                 s["upper"], s["lower"], s["decimals"], s["after"])
         except Exception:
             continue
         if d.FormatSpecOverTolerance != hi or d.FormatSpecUnderTolerance != lo:

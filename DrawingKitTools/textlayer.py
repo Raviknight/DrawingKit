@@ -233,7 +233,8 @@ def dimension_record(dim):
     except Exception:
         value = None
     if dims.is_limits(dim):
-        hi, lo = dim.FormatSpecOverTolerance, dim.FormatSpecUnderTolerance
+        hi, lo = dims.strip_dual(dim.FormatSpecOverTolerance), \
+            dims.strip_dual(dim.FormatSpecUnderTolerance)
         pre = spec.strip()
         text = ("%s %s / %s" % (pre, hi, lo)).strip()
         # text after the size ('AF', 'p6') rides on the upper line
@@ -247,6 +248,9 @@ def dimension_record(dim):
                 "value": value, "places": None, "upper": None, "lower": None,
                 "limits": [hi, lo], "type": "limit", "count": _count(spec)}
     printed = printed_text(dim)
+    m_dual = re.search(r"\[([^\[\]]*)\]", printed)
+    dual = m_dual.group(1).strip() if m_dual else None
+    printed = dims.strip_dual(printed)
     # the number as printed (after any 4X count)
     body = re.sub(r"^\s*\d+\s*[Xx×]\s*", "", printed)
     num = re.search(r"[-+]?(?:\d+\.?\d*|\.\d+)", body)
@@ -267,7 +271,8 @@ def dimension_record(dim):
         ttype = "reference"
     elif has_tol:
         if dim.ArbitraryTolerances:
-            upper, lower = dim.FormatSpecOverTolerance, dim.FormatSpecUnderTolerance
+            upper, lower = dims.strip_dual(dim.FormatSpecOverTolerance), \
+                dims.strip_dual(dim.FormatSpecUnderTolerance)
         else:
             upper = _fmt(dim.FormatSpecOverTolerance or "%+.2w", over)
             lower = _fmt(dim.FormatSpecUnderTolerance or "%+.2w", under)
@@ -286,9 +291,12 @@ def dimension_record(dim):
         text += " ±%s" % upper
     elif upper is not None:
         text += " %s/%s" % (upper, lower)
-    return {"text": text.strip(), "value_text": value_text, "value": value, "places": places,
-            "upper": upper, "lower": lower, "limits": None, "type": ttype,
-            "count": _count(spec)}
+    rec = {"text": text.strip(), "value_text": value_text, "value": value, "places": places,
+           "upper": upper, "lower": lower, "limits": None, "type": ttype,
+           "count": _count(spec)}
+    if dual:
+        rec["dual"] = dual            # the value in the other unit, as printed
+    return rec
 
 
 def _length_factor(dim):
@@ -646,6 +654,11 @@ def characteristics(page):
             kind = _dim_kind(v)
             if kind == "length" and ("⌀" in r["text"] or "Ø" in r["text"]):
                 kind = "diameter"              # across a cylinder, seen from the side
+            extra = {}
+            if r.get("dual"):
+                # dual dimensioning: the bracketed value, in the other unit
+                from . import dims
+                extra = {"dual": r["dual"], "dual_unit": dims.secondary_unit()}
             items.append(_item(
                 kind, r["text"], cx + float(v.X), cy + float(v.Y), v.Name,
                 nominal=r["value_text"], places=r["places"],
@@ -653,7 +666,7 @@ def characteristics(page):
                 upper_tol=r["upper"], lower_tol=r["lower"], limits=r["limits"],
                 tolerance_type=r["type"],
                 tolerance_source="general" if r["type"] == "general" else "stated",
-                count=r["count"], view=view.Label, unit=unit))
+                count=r["count"], view=view.Label, unit=unit, **extra))
         except Exception as e:
             App.Console.PrintWarning("DrawingKit characteristics: %s: %s\n" % (v.Label, e))
     for v in page.Views:

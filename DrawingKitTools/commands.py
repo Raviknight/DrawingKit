@@ -3045,6 +3045,48 @@ class DimensionDialog(ui.Popover):
                 "basic": self.basic.isChecked(), "reference": self.reference.isChecked()}
 
 
+class DualDimensions:
+    def GetResources(self):
+        return {"Pixmap": icon("DrawingKit_DualDimensions.svg"),
+                "MenuText": "Dual dimensions",
+                "ToolTip": "Show dimensions in the other unit too, in brackets: 25.40 [1.000] "
+                           "on a metric sheet, .500 [12.70] on an inch one, tolerances and "
+                           "limits converted as well. With dimensions selected: just those "
+                           "(on, or off again); with nothing selected: the whole sheet."}
+
+    def IsActive(self):
+        return App.ActiveDocument is not None and bool(pages(App.ActiveDocument))
+
+    def Activated(self):
+        from . import dims as dimsmod
+        sel = [o for o in Gui.Selection.getSelection()
+               if o.isDerivedFrom("TechDraw::DrawViewDimension")]
+        page = target_page()
+        if page is None:
+            warn("Open the page first.")
+            return
+        doc = page.Document
+        if sel:
+            on = not all(dimsmod.dual(d) for d in sel)
+
+            def work():
+                for d in sel:
+                    dimsmod.set_dual(d, "on" if on else "off")
+                return dimsmod.refresh_dual(page)
+            run_in_transaction(doc, "DrawingKit dual dimensions", work)
+            say("Dual dimensions %s for %d dimension(s)" % ("on" if on else "off", len(sel)))
+        else:
+            on = getattr(page, dimsmod.DUAL_PROP, "") != "on"
+
+            def work():
+                dimsmod.set_dual(page, "on" if on else "")
+                return dimsmod.refresh_dual(page)
+            run_in_transaction(doc, "DrawingKit dual dimensions", work)
+            say("Dual dimensions %s on %s (secondary unit: %s)"
+                % ("on" if on else "off", page.Label, dimsmod.secondary_unit()))
+        doc.recompute()
+
+
 class EditDimension:
     def GetResources(self):
         return {"Pixmap": icon("DrawingKit_EditDimension.svg"),
@@ -4613,6 +4655,7 @@ COMMANDS = [
     ("DrawingKit_CenterMarks", CenterMarks()),
     ("DrawingKit_HoleCallout", HoleCallout()),
     ("DrawingKit_EditDimension", EditDimension()),
+    ("DrawingKit_DualDimensions", DualDimensions()),
     ("DrawingKit_Datum", DatumFlag()),
     ("DrawingKit_DatumTarget", DatumTarget()),
     ("DrawingKit_ToleranceFrame", ToleranceFrame()),
@@ -4701,6 +4744,7 @@ COMMAND_GROUPS = [
                           "DrawingKit_Phantom", "DrawingKit_Shaded",
                           "DrawingKit_SpeedToggle"]),
     ("DrawingKit dimensions", ["DrawingKit_Dimension", "DrawingKit_Ordinate", "DrawingKit_EditDimension",
+                               "DrawingKit_DualDimensions",
                                "DrawingKit_CenterMarks", "DrawingKit_Centerline",
                                "DrawingKit_HoleCallout", "DrawingKit_Chamfer"]),
     ("DrawingKit annotation", ["DrawingKit_SurfaceFinish", "DrawingKit_Weld",
