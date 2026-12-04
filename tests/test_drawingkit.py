@@ -712,6 +712,180 @@ class TestInsertView(DocTest):
         self.assertEqual(sorted(v.Name for v in extras), sorted([iso.Name, own.Name]))
 
 
+class TestThreadLines(DocTest):
+    def _tapped_block(self):
+        """60 x 40 x 20 block: a blind M6 (drill 14 deep, thread 8) at x=15
+        and a through M8 at x=45, both at y=20, from the top face."""
+        import Part
+        doc = self.doc
+        body = doc.addObject("PartDesign::Body", "Body")
+        box = doc.addObject("PartDesign::AdditiveBox", "Box")
+        body.addObject(box)
+        box.Length, box.Width, box.Height = 60, 40, 20
+        doc.recompute()
+        for name, x, depth, tdepth in (("M6", 15, 14, 8), ("M8", 45, None, None)):
+            sk = doc.addObject("Sketcher::SketchObject", "Sk" + name)
+            body.addObject(sk)
+            sk.AttachmentSupport = [(box, "Face6")]
+            sk.MapMode = "FlatFace"
+            sk.addGeometry(Part.Circle(App.Vector(x, 20, 0), App.Vector(0, 0, 1), 3), False)
+            doc.recompute()
+            h = doc.addObject("PartDesign::Hole", "Hole" + name)
+            body.addObject(h)
+            h.Profile = sk
+            h.Threaded = True
+            h.ThreadType = "ISOMetricProfile"
+            h.ThreadSize = [s for s in h.getEnumerationsOfProperty("ThreadSize")
+                            if s.startswith(name + "x")][0]
+            if depth is None:
+                h.DepthType = "ThroughAll"
+            else:
+                h.DepthType = "Dimension"
+                h.Depth = depth
+                h.ThreadDepthType = "Dimension"
+                h.ThreadDepth = tdepth
+            doc.recompute()
+        return body
+
+    def _view(self, page, src, d, name="V"):
+        v = self.doc.addObject("TechDraw::DrawViewPart", name)
+        page.addView(v)
+        v.Source = [src]
+        v.Direction, v.XDirection = d, App.Vector(1, 0, 0)
+        self.doc.recompute()
+        return v
+
+    def _line_numbers(self, view):
+        import io
+        import re
+        import zipfile
+        x = zipfile.ZipFile(io.BytesIO(bytes(view.dumpPropertyContent("CosmeticEdges")))) \
+            .read("Persistence.xml").decode()
+        return list(zip(re.findall(r'<Style value="(\d+)"', x), re.findall(r'<LineNumber value="(\d+)"', x)))
+
+    def test_tapped_holes(self):
+        from DrawingKitTools import standards, threads
+        body = self._tapped_block()
+        page = core.create_page(self.doc, "A3", "Landscape")
+        top = self._view(page, body, App.Vector(0, 0, 1), "Top")
+        # end-on: a thin three-quarter circle at the major diameter, open
+        # in the upper right quarter
+        self.assertEqual(sorted(threads.plan(top)),
+                         [("arc", (-15.0, 0.0), 3.0, 90.0, 360.0, threads.SOLID),
+                          ("arc", (15.0, 0.0), 4.0, 90.0, 360.0, threads.SOLID)])
+        old = standards.setting()
+        standards.set_setting("ASME")
+        try:
+            self.assertEqual(sorted(i[0] for i in threads.plan(top)), ["circle", "circle"])
+            self.assertTrue(all(i[3] == threads.DASHED for i in threads.plan(top)))
+        finally:
+            standards.set_setting(old)
+        # from the side the threads are hidden: nothing unless hidden lines show
+        front = self._view(page, body, App.Vector(0, -1, 0), "Front")
+        self.assertEqual(threads.plan(front), [])
+        # a section through the holes: thin lines at the major diameter, a
+        # thick one across where the blind thread stops (8 deep from z=20)
+        sec = self.doc.addObject("TechDraw::DrawViewSection", "Sec")
+        page.addView(sec)
+        sec.BaseView, sec.Source = front, [body]
+        sec.SectionNormal = sec.Direction = App.Vector(0, -1, 0)
+        sec.XDirection = App.Vector(1, 0, 0)
+        sec.SectionOrigin = App.Vector(30, 20, 10)
+        self.doc.recompute()
+        items = threads.plan(sec)
+        thin = sorted((round(i[1][0], 3), round(i[1][1], 3), round(i[2][0], 3), round(i[2][1], 3))
+                      for i in items if not i[4])
+        self.assertEqual(thin, [(-18.0, 2.0, -18.0, 10.0), (-12.0, 2.0, -12.0, 10.0),
+                                (11.0, -10.0, 11.0, 10.0), (19.0, -10.0, 19.0, 10.0)])
+        thick = [i for i in items if i[4]]
+        self.assertEqual(len(thick), 1)
+        self.assertAlmostEqual(thick[0][1][1], 2.0, places=6)
+        self.assertTrue(all(i[3] == threads.SOLID for i in items))
+        # the cut behind the holes keeps them, hidden; in front, they are gone
+        sec.HardHidden = True
+        sec.SectionOrigin = App.Vector(30, 10, 10)
+        self.doc.recompute()
+        self.assertEqual(len(threads.plan(sec)), 5)
+        self.assertTrue(all(i[3] == threads.DASHED for i in threads.plan(sec)))
+        sec.SectionOrigin = App.Vector(30, 30, 10)
+        self.doc.recompute()
+        self.assertEqual(threads.plan(sec), [])
+        # drawn once, in the style asked for (TechDraw would dash them all)
+        self.assertEqual(threads.draw(top), 2)
+        self.assertEqual(len(top.CosmeticEdges), 2)
+        self.assertEqual(threads.draw(top), 2)
+        self.assertEqual(len(top.CosmeticEdges), 2)
+        self.assertEqual(self._line_numbers(top), [("1", "1"), ("1", "1")])
+        st = threads._state(top)
+        self.assertEqual(sorted(st["tags"]), sorted(ce.Tag for ce in top.CosmeticEdges))
+        # the thread made deeper: drawn again where it now stops
+        sec.SectionOrigin = App.Vector(30, 20, 10)
+        sec.HardHidden = False
+        self.doc.recompute()
+        threads.draw(sec)
+        self.doc.getObject("HoleM6").ThreadDepth = 10
+        self.doc.recompute()
+        threads.refresh_page(page)
+        thick = [i for i in threads.plan(sec) if i[4]]
+        self.assertAlmostEqual(thick[0][1][1], 0.0, places=6)
+        self.assertEqual(len(sec.CosmeticEdges), 5)
+        self.assertEqual(threads.clear(top), 2)
+        self.assertEqual(len(top.CosmeticEdges), 0)
+
+    def test_thread_on_a_shaft(self):
+        from DrawingKitTools import threads
+        shaft = self.doc.addObject("Part::Cylinder", "Shaft")
+        shaft.Radius, shaft.Height = 5, 30
+        self.doc.recompute()
+        page = core.create_page(self.doc, "A3", "Landscape")
+        side = self._view(page, shaft, App.Vector(0, -1, 0), "Side")
+        end = self._view(page, shaft, App.Vector(0, 0, 1), "End")
+        names = []
+        for i in range(8):
+            try:
+                e = side.getEdgeByIndex(i)
+            except Exception:
+                break
+            if "Line" in type(e.Curve).__name__:
+                names.append("Edge%d" % i)
+        self.assertTrue(names)
+        it = threads.add_picked(page, side, names[0], "", length=12)
+        self.assertEqual(it["name"], "M10x1.5")                    # ISO coarse pitch
+        self.assertAlmostEqual(2 * it["r"], 10 - 1.22687 * 1.5, places=6)   # minor diameter
+        items = threads.plan(side)
+        thin = [i for i in items if not i[4]]
+        self.assertEqual(sorted(round(i[1][0], 3) for i in thin), [-4.08, 4.08])
+        ys = sorted({round(y, 3) for i in thin for y in (i[1][1], i[2][1])})
+        self.assertEqual(len(ys), 2)
+        self.assertAlmostEqual(ys[1] - ys[0], 12.0, places=6)
+        self.assertEqual(len([i for i in items if i[4]]), 1)          # where it stops
+        # end-on from the end it starts at: the three-quarter circle at the minor diameter
+        self.assertEqual([(i[0], round(i[2], 3)) for i in threads.plan(end)], [("arc", 4.08)])
+        threads.draw_page(page)
+        self.assertEqual(len(side.CosmeticEdges), 3)
+        # given again: replaced, not added
+        threads.add_picked(page, side, names[0], "M10x1.25")
+        self.assertEqual(len(threads.picked(page)), 1)
+        self.assertTrue(threads.remove_picked(page, side, names[0]))
+        self.assertEqual(threads.picked(page), [])
+        threads.draw_page(page)
+        self.assertEqual(len(side.CosmeticEdges), 0)
+
+    def test_centre_marks_draw_as_chain_lines(self):
+        from DrawingKitTools import threads
+        body = self._tapped_block()
+        page = core.create_page(self.doc, "A3", "Landscape")
+        top = self._view(page, body, App.Vector(0, 0, 1), "Top")
+        self.assertGreater(core.add_center_marks(top), 0)
+        nums = self._line_numbers(top)
+        self.assertTrue(nums and all(s == n == str(core.CENTER_LINE_STYLE) for s, n in nums))
+        marks = list(getattr(top, core.MARKS_PROP))
+        threads.draw(top)          # tags change: the marks' list follows
+        have = {ce.Tag for ce in top.CosmeticEdges}
+        self.assertTrue(set(getattr(top, core.MARKS_PROP)) <= have)
+        self.assertEqual(len(getattr(top, core.MARKS_PROP)), len(marks))
+
+
 class TestSimplifiedGear(DocTest):
     def _gear(self):
         from PartDesign import InvoluteGearFeature

@@ -1627,6 +1627,11 @@ def refresh_page(page):
     except Exception:
         pass
     try:
+        from . import threads
+        threads.refresh_page(page)    # thread lines follow the model
+    except Exception:
+        pass
+    try:
         from . import captions
         captions.clear_page(page)     # section captions off the dimension lines
     except Exception:

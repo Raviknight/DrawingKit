@@ -251,6 +251,11 @@ def after_new_views(page, views, tries=40, every_ms=250):
                 core.add_center_marks(o)
             except Exception as e:
                 App.Console.PrintWarning("DrawingKit centre marks: %s\n" % e)
+            try:
+                from . import threads
+                threads.draw(o)
+            except Exception as e:
+                App.Console.PrintWarning("DrawingKit thread lines: %s\n" % e)
         if objs:
             objs[0].Document.recompute()
     QtCore.QTimer.singleShot(every_ms, look)
@@ -1136,6 +1141,118 @@ class CenterMarks:
         total = run_in_transaction(doc, "DrawingKit centre marks",
                                    lambda: sum(core.add_center_marks(v) for v in views))
         say("%d centre line(s) on %d view(s)" % (total, len(views)))
+
+
+class ThreadLines:
+    def GetResources(self):
+        return {"Pixmap": icon("DrawingKit_ThreadLines.svg"),
+                "MenuText": "Thread lines",
+                "ToolTip": "Draws the thin lines that show a screw thread (ISO 6410 / ASME "
+                           "Y14.6). Tapped holes (PartDesign Hole, Threaded) are found by "
+                           "themselves; for a threaded shaft or stud, select its outline or "
+                           "circle on a view and give the size and length. With views or "
+                           "nothing selected: draws them on those views or the whole sheet "
+                           "(run again to take them off)."}
+
+    def IsActive(self):
+        return App.ActiveDocument is not None and bool(pages(App.ActiveDocument))
+
+    def Activated(self):
+        from . import threads
+        views, edge = [], None
+        for sel in Gui.Selection.getSelectionEx():
+            obj = sel.Object
+            if obj.isDerivedFrom("TechDraw::DrawProjGroup"):
+                views.extend(obj.Views)
+                continue
+            if not obj.isDerivedFrom("TechDraw::DrawViewPart"):
+                continue
+            edges = [n for n in sel.SubElementNames if n.startswith("Edge")]
+            if edges and edge is None:
+                edge = (obj, edges[0])
+            else:
+                views.append(obj)
+        if edge is not None:
+            self.pick(*edge)
+            return
+        page = target_page() if not views else parent_page(views[0])
+        if page is None:
+            warn("Select views, a shaft's edge, or the page first.")
+            return
+        views = views or core.part_views(page)
+        doc = page.Document
+        drawn = [v for v in views if threads._state(v).get("tags")]
+        if drawn and len(drawn) == len([v for v in views if threads.plan(v)]):
+            n = run_in_transaction(doc, "DrawingKit thread lines off",
+                                   lambda: sum(threads.clear(v) for v in views))
+            say("Thread lines off (%d line(s) taken away)" % n)
+        else:
+            n = run_in_transaction(doc, "DrawingKit thread lines",
+                                   lambda: threads.draw_page(page, views))
+            if n:
+                say("%d thread line(s) on %d view(s)" % (n, len(views)))
+            else:
+                warn("No threads found. Tapped holes need a PartDesign Hole with "
+                     "Threaded on (not Model thread); for a shaft, select its outline.")
+        doc.recompute()
+
+    def pick(self, view, edge_name):
+        from . import threads
+        page = parent_page(view)
+        cyl = threads.cylinder_of(view, edge_name)
+        if cyl is None:
+            warn("That edge isn't a round shaft's outline or circle.")
+            return
+        _c, _a, R, lo, hi = cyl
+        dlg = QtWidgets.QDialog(Gui.getMainWindow())
+        dlg.setWindowTitle("Thread on a shaft")
+        form = QtWidgets.QFormLayout(dlg)
+        p = threads.coarse_pitch(round(2 * R, 3))
+        name = QtWidgets.QLineEdit("M%s" % threads._n(2 * R) + ("x%s" % threads._n(p) if p else ""))
+        name.setToolTip("Designation, e.g. M10x1.5 (the pitch sets the minor diameter)")
+        length = QtWidgets.QLineEdit("")
+        length.setPlaceholderText("whole length (%s mm)" % threads._n(hi - lo))
+        start = QtWidgets.QComboBox()
+        start.addItems(["The shaft's free end", "One end", "The other end"])
+        form.addRow("Thread", name)
+        form.addRow("Length (mm)", length)
+        form.addRow("Starts at", start)
+        box = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok |
+                                         QtWidgets.QDialogButtonBox.Cancel)
+        remove = box.addButton("Remove thread", QtWidgets.QDialogButtonBox.DestructiveRole)
+        what = []
+        box.accepted.connect(dlg.accept)
+        box.rejected.connect(dlg.reject)
+        remove.clicked.connect(lambda: (what.append("remove"), dlg.accept()))
+        form.addRow(box)
+        if not (dlg.exec_() if hasattr(dlg, "exec_") else dlg.exec()):
+            return
+        doc = page.Document
+        if what:
+            ok = run_in_transaction(doc, "DrawingKit thread off",
+                                    lambda: threads.remove_picked(page, view, edge_name)
+                                    and threads.draw_page(page) is not None)
+            say("Thread taken off" if ok else "That shaft had no thread given by hand")
+            doc.recompute()
+            return
+        try:
+            ln = float(length.text().replace(",", ".")) if length.text().strip() else None
+        except ValueError:
+            warn("The length should be a number in mm.")
+            return
+        from_end = (None, "lo", "hi")[start.currentIndex()]
+
+        def work():
+            it = threads.add_picked(page, view, edge_name, name.text().strip(), None, ln, from_end)
+            threads.draw_page(page)
+            return it
+        try:
+            it = run_in_transaction(doc, "DrawingKit thread", work)
+        except ValueError as e:
+            warn(str(e))
+            return
+        say("Thread %s, %s mm long" % (it["name"], threads._n(abs(it["tb"] - it["ta"]))))
+        doc.recompute()
 
 
 class DetailView:
@@ -4653,6 +4770,7 @@ COMMANDS = [
     ("DrawingKit_AuxView", AuxiliaryView()),
     ("DrawingKit_Dimension", SmartDimension()),
     ("DrawingKit_CenterMarks", CenterMarks()),
+    ("DrawingKit_ThreadLines", ThreadLines()),
     ("DrawingKit_HoleCallout", HoleCallout()),
     ("DrawingKit_EditDimension", EditDimension()),
     ("DrawingKit_DualDimensions", DualDimensions()),
@@ -4745,7 +4863,7 @@ COMMAND_GROUPS = [
                           "DrawingKit_SpeedToggle"]),
     ("DrawingKit dimensions", ["DrawingKit_Dimension", "DrawingKit_Ordinate", "DrawingKit_EditDimension",
                                "DrawingKit_DualDimensions",
-                               "DrawingKit_CenterMarks", "DrawingKit_Centerline",
+                               "DrawingKit_CenterMarks", "DrawingKit_Centerline", "DrawingKit_ThreadLines",
                                "DrawingKit_HoleCallout", "DrawingKit_Chamfer"]),
     ("DrawingKit annotation", ["DrawingKit_SurfaceFinish", "DrawingKit_Weld",
                                "DrawingKit_Datum", "DrawingKit_DatumTarget",

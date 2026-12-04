@@ -446,6 +446,8 @@ def draw_trails(view):
                                     TRAIL_STYLE, TRAIL_WEIGHT)
         if tag:
             tags.append(tag)
+    remap = core.fix_line_types(view, tags)
+    tags = [remap.get(t, t) for t in tags]
     setattr(view, TRAILS, json.dumps(tags))
     view.touch()
     return len(tags)

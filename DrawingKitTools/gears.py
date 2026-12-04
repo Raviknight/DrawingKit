@@ -359,6 +359,8 @@ def add_pitch_lines(view):
                                         core.CENTER_LINE_STYLE, weight)
         if tag:
             tags.append(tag)
+    remap = core.fix_line_types(view, tags)
+    tags = [remap.get(t, t) for t in tags]
     for p, doc in ((LINES, "Pitch lines DrawingKit drew on this simplified gear"),
                    (LINE_KEYS, "Where they are (tags change on reopening)")):
         if p not in view.PropertiesList:

@@ -42,6 +42,9 @@ class Hole:
         self.spotface = False
         self.csink = None         # (diameter at the surface, included angle)
         self.thread = None        # (designation e.g. 'M6x1-6H', thread depth or None)
+        self.thread_major = None  # the thread's major diameter (the drill is its minor)
+        self.thread_modelled = False   # the Hole feature models the thread's helix itself
+        self.thread_entry = None  # 0 or 1: the end (t0 / t1) the thread starts from
         self.ends_open = None     # (t0 end, t1 end) open to air (or a wider bore)
         self.lead = 0.0           # a step of a stepped bore: from the face it is reached from
         self.gallery = None       # the internal passage it is drilled into
@@ -585,8 +588,17 @@ def attach_threads(holes, objs):
         for h in holes:
             if abs(h.radius - drill_r) > 1e-3:
                 continue
-            if any(_same_line(h.centre, h.axis, c, axis) for c in centres):
+            hit = [c for c in centres if _same_line(h.centre, h.axis, c, axis)]
+            if hit:
                 h.thread = info
+                ts = (hit[0] - h.centre).dot(h.axis)      # the sketch: where it is drilled from
+                h.thread_entry = 0 if abs(ts - h.t0) <= abs(ts - h.t1) else 1
+                try:
+                    h.thread_major = float(getattr(feat.ThreadDiameter, "Value",
+                                                   feat.ThreadDiameter))
+                except Exception:
+                    h.thread_major = None
+                h.thread_modelled = bool(getattr(feat, "ModelThread", False))
     return holes
 
 

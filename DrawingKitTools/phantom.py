@@ -139,6 +139,8 @@ def add(view, obj, angle=0.0, pivot=(0.0, 0.0), move=(0.0, 0.0)):
     item = {"part": obj.Name, "angle": float(angle), "pivot": [float(pivot[0]), float(pivot[1])],
             "move": [float(move[0]), float(move[1])], "tags": []}
     item["tags"] = _draw(view, item)
+    remap = core.fix_line_types(view, item["tags"])
+    item["tags"] = [remap.get(t, t) for t in item["tags"]]
     items = entries(view)
     items.append(item)
     _store(view, items)
@@ -159,6 +161,9 @@ def refresh(view):
         except Exception as e:
             App.Console.PrintWarning("DrawingKit alternate position: %s\n" % e)
         n += len(item["tags"])
+    remap = core.fix_line_types(view, [t for item in items for t in item["tags"]])
+    for item in items:
+        item["tags"] = [remap.get(t, t) for t in item["tags"]]
     _store(view, items)
     view.touch()
     return n

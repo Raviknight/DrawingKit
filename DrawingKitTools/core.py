@@ -2569,6 +2569,15 @@ def view_scale(view):
     return float(view.getScale()) if hasattr(view, "getScale") else float(view.Scale)
 
 
+def _shape_key(shape):
+    """A cache key for a shape. hashCode() alone is where the shape sits in
+    memory, which a new shape can take over once the old one is gone (an
+    exploded view's parts moved, say): its box goes with it."""
+    bb = shape.BoundBox
+    return (shape.hashCode(), round(bb.XMin, 2), round(bb.YMin, 2), round(bb.ZMin, 2),
+            round(bb.XMax, 2), round(bb.YMax, 2), round(bb.ZMax, 2))
+
+
 def shape_centre(shape, direction=None):
     """The point TechDraw centres a view of ``shape`` on: the exact
     bounding-box centre. Shape.BoundBox is not exact once the part has been
@@ -2577,7 +2586,7 @@ def shape_centre(shape, direction=None):
     TechDraw's edges."""
     direction = App.Vector(direction) if direction is not None else App.Vector(0, 0, 1)
     try:
-        key = (shape.hashCode(), round(direction.x, 6), round(direction.y, 6), round(direction.z, 6))
+        key = (_shape_key(shape), round(direction.x, 6), round(direction.y, 6), round(direction.z, 6))
     except Exception:
         key = None
     if key is not None and key in _CENTRES:
@@ -2661,7 +2670,7 @@ def view_offset(view, shape=None):
     shape = shape or source_shape(view.Source)
     d, right, up = view_axes(view)
     try:
-        key = (view.Document.Name, view.Name, shape.hashCode(),
+        key = (view.Document.Name, view.Name, _shape_key(shape),
                round(d.x, 6), round(d.y, 6), round(d.z, 6), round(right.x, 6), round(right.y, 6))
     except Exception:
         return 0.0, 0.0
@@ -3313,6 +3322,74 @@ def _visible_circle_centres(view):
 MARKS_GEOM_PROP = "DrawingKitCenterMarkLines"
 
 
+def fix_line_types(view, tags):
+    """Make the cosmetic lines ``tags`` draw in the style they were made
+    with. TechDraw's makeCosmeticLine / Circle / CircleArc keep the style
+    but give every line ISO line type 2 (dashed), which is what is drawn;
+    the line type is set here through the view's stored edges. That makes
+    TechDraw tag all of the view's cosmetic edges afresh, so tags kept in
+    the view's DrawingKit properties are changed to match. Returns
+    {old tag: new tag} (empty when nothing needed changing)."""
+    import io
+    import zipfile
+    tags = set(t for t in tags if t)
+    if not tags:
+        return {}
+    try:
+        raw = bytes(view.dumpPropertyContent("CosmeticEdges"))
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+        name = zf.namelist()[0]
+        xml = zf.read(name).decode("utf-8")
+    except Exception:
+        return {}
+    # the stored edges come in the view's order (circles are stored
+    # without their tag)
+    order = [ce.Tag for ce in (view.CosmeticEdges or [])]
+    seen, changed = [0], [False]
+
+    def fix(m):
+        block = m.group(0)
+        i = seen[0]
+        seen[0] += 1
+        t = order[i] if i < len(order) else None
+        st = re.search(r'<Style value="(\d+)"', block)
+        ln = re.search(r'<LineNumber value="(\d+)"', block)
+        if t in tags and st and ln and st.group(1) != ln.group(1):
+            changed[0] = True
+            return block.replace(ln.group(0), '<LineNumber value="%s"' % st.group(1))
+        return block
+    xml = re.sub(r"<CosmeticEdge\b.*?</CosmeticEdge>", fix, xml, flags=re.S)
+    if not changed[0] or seen[0] != len(order):
+        return {}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(name, xml)
+    try:
+        view.restorePropertyContent("CosmeticEdges", buf.getvalue())
+    except Exception:
+        return {}
+    now = [ce.Tag for ce in (view.CosmeticEdges or [])]
+    if len(now) != len(order):
+        return {}
+    remap = {a: b for a, b in zip(order, now) if a and a != b}
+    if remap:
+        pat = re.compile("|".join(re.escape(a) for a in remap))
+        for p in view.PropertiesList:
+            if not p.startswith("DrawingKit"):
+                continue
+            try:
+                v = getattr(view, p)
+            except Exception:
+                continue
+            if isinstance(v, str) and pat.search(v):
+                setattr(view, p, pat.sub(lambda m: remap[m.group(0)], v))
+            elif isinstance(v, list) and v and all(isinstance(s, str) for s in v) and \
+                    any(pat.search(s) for s in v):
+                setattr(view, p, [pat.sub(lambda m: remap[m.group(0)], s) for s in v])
+    view.touch()
+    return remap
+
+
 def _mark_key(ce):
     """Where a cosmetic line or circle is: its tag changes each time the file
     is opened, this doesn't."""
@@ -3507,6 +3584,8 @@ def add_center_marks(view, keep=None):
                                       CENTER_LINE_STYLE, weight)
         if tag:
             tags.append(tag)
+    remap = fix_line_types(view, tags)
+    tags = [remap.get(t, t) for t in tags]
     if MARKS_PROP not in view.PropertiesList:
         view.addProperty("App::PropertyStringList", MARKS_PROP, "DrawingKit",
                          "Cosmetic lines DrawingKit made as centre marks (replaced on refresh)")
