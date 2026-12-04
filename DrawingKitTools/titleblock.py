@@ -24,7 +24,6 @@ from . import standards
 
 PREFS = standards.PREFS
 COMPANY_PREF = "CompanyTitleBlockFile"
-TOL_ROW_PREF = "ToleranceRow"        # auto / on / off
 STYLE_PREF = "TitleBlockStyle"       # auto / ISO / ANSI
 
 # Fields worth saving as defaults: the same on every drawing
@@ -280,24 +279,6 @@ def save_company_defaults(values, path):
     write_file(path, values)
     set_company_file(path)
     return path
-
-
-def wants_tolerance_row():
-    """Should new sheets have the tolerance row (units, X.X / X.XX / X.XXX,
-    angles, finish)? 'ToleranceRow' preference: on, off or auto (ASME, or
-    saved defaults that fill any of those fields)."""
-    try:
-        pref = App.ParamGet(PREFS).GetString(TOL_ROW_PREF, "auto") or "auto"
-    except Exception:
-        pref = "auto"
-    if pref in ("on", "off"):
-        return pref == "on"
-    if standards.is_asme():
-        return True
-    saved = {}
-    for path in (company_file(), user_file()):
-        saved.update(read_file(path))
-    return any(saved.get(k) for k in TOLERANCE_FIELDS if k != "units")
 
 
 def _template_defaults(key):

@@ -22,6 +22,71 @@ import FreeCAD as App
 PREFS = "User parameter:BaseApp/Preferences/Mod/DrawingKit"
 TD_DIMS = "User parameter:BaseApp/Preferences/Mod/TechDraw/Dimensions"
 CHOICES = [("auto", "Auto (as TechDraw)"), ("ISO", "ISO"), ("ASME", "ASME")]
+# the standard and its unit in one choice (DrawingKit's own title blocks
+# follow both); "auto" leaves the unit as it is
+UNIT_CHOICES = [("auto", "Auto (as TechDraw)"), ("ISO-mm", "ISO (mm)"),
+                ("ASME-in", "ASME (inch)"), ("ASME-mm", "ASME (mm)")]
+UNITS = "User parameter:BaseApp/Preferences/Units"
+INCH_SCHEMAS = (2, 3, 5)          # FreeCAD's unit systems that write inches
+
+
+def unit():
+    """'in' or 'mm': the unit FreeCAD writes values in."""
+    try:
+        schema = App.ParamGet(UNITS).GetInt("UserSchema", 0)
+    except Exception:
+        schema = 0
+    return "in" if schema in INCH_SCHEMAS else "mm"
+
+
+def set_unit(u):
+    """Make FreeCAD write values in ``u`` ('in' / 'mm'), if it doesn't yet:
+    Imperial decimal for inches, Standard (mm, kg, s) for millimetres.
+    Returns True if it changed."""
+    if u not in ("in", "mm"):
+        raise ValueError("Unit must be in or mm")
+    if unit() == u:
+        return False
+    schema = 3 if u == "in" else 0
+    App.ParamGet(UNITS).SetInt("UserSchema", schema)
+    try:
+        App.Units.setSchema(schema)          # now, not only after a restart
+    except Exception:
+        pass
+    return True
+
+
+def choice():
+    """The standard and unit as one of UNIT_CHOICES."""
+    s = setting()
+    if s == "auto":
+        return "auto"
+    if s == "ISO":
+        return "ISO-mm"
+    return "ASME-in" if unit() == "in" else "ASME-mm"
+
+
+def as_choice(value):
+    """A stored 'ISO' / 'ASME' (DrawingKit before units were part of it)
+    as one of UNIT_CHOICES, with the unit FreeCAD is set to now."""
+    if value == "ISO":
+        return "ISO-mm"
+    if value == "ASME":
+        return "ASME-in" if unit() == "in" else "ASME-mm"
+    return value
+
+
+def set_choice(value):
+    """Set the standard (and the unit) from one of UNIT_CHOICES; plain
+    'ISO' / 'ASME' set the standard only."""
+    if value in ("auto", "ISO", "ASME"):
+        set_setting(value)
+        return
+    std, _, u = str(value).partition("-")
+    if std not in ("ISO", "ASME") or u not in ("in", "mm"):
+        raise ValueError("Unknown standard %r" % value)
+    set_setting(std)
+    set_unit(u)
 
 
 def setting():

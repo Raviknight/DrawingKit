@@ -715,10 +715,12 @@ class DrawingStandard:
     def GetResources(self):
         return {"Pixmap": icon("DrawingKit_Standard.svg"),
                 "MenuText": "Drawing standard (ISO / ASME)",
-                "ToolTip": "One standard for DrawingKit: section and detail captions, the "
-                           "projection of new sheets, dimension style, which GD&T symbols the "
-                           "frame offers and the weld line. Auto follows TechDraw's dimension "
-                           "standard preference."}
+                "ToolTip": "One standard and unit for DrawingKit: ISO (mm), ASME (inch) or "
+                           "ASME (mm). It sets section and detail captions, the projection and "
+                           "title block of new sheets, dimension style, which GD&T symbols the "
+                           "frame offers and the weld line; the unit is FreeCAD's own unit "
+                           "system (what dimensions are written in). Auto follows TechDraw's "
+                           "dimension standard preference and leaves the unit alone."}
 
     def IsActive(self):
         return True
@@ -727,8 +729,8 @@ class DrawingStandard:
         from . import standards
         pop = ui.Popover("Drawing standard")
         choices = [(v, lab if v != "auto" else "Auto (TechDraw: %s)" % standards.techdraw_standard())
-                   for v, lab in standards.CHOICES]
-        combo = ui.combo(choices, standards.setting(), 170)
+                   for v, lab in standards.UNIT_CHOICES]
+        combo = ui.combo(choices, standards.choice(), 170)
         page = None
         try:
             page = target_page()
@@ -740,8 +742,8 @@ class DrawingStandard:
         pop.add_row(combo, apply_now, stretch=True)
         if not pop.run():
             return
-        standards.set_setting(combo.currentData())
-        msg = "Drawing standard: %s" % standards.current()
+        standards.set_choice(combo.currentData())
+        msg = "Drawing standard: %s, values in %s" % (standards.current(), standards.unit())
         if page is not None and apply_now.isChecked():
             doc = page.Document
             n = run_in_transaction(doc, "DrawingKit drawing standard",
@@ -1113,10 +1115,11 @@ class CenterMarks:
     def GetResources(self):
         return {"Pixmap": icon("DrawingKit_CenterMarks.svg"),
                 "MenuText": "Centre marks and centre lines",
-                "ToolTip": "Adds centre marks to holes and round features seen end-on, "
-                           "and centre lines along their axes seen from the side. "
-                           "Select views, or the page for all views. Run again to "
-                           "refresh them after changes."}
+                "ToolTip": "Centre marks on holes and round features seen end-on, and "
+                           "centre lines along their axes seen from the side: on the "
+                           "selected views, or (nothing selected) on every view, or one "
+                           "centre line you draw by clicking two edges or points. Run again "
+                           "to refresh them after changes."}
 
     def IsActive(self):
         return App.ActiveDocument is not None and bool(pages(App.ActiveDocument))
@@ -1134,6 +1137,15 @@ class CenterMarks:
             page = target_page()
             if page is None:
                 warn("Select views or the page first.")
+                return
+            pop = ui.Popover("Centre marks and centre lines")
+            how = ui.combo([("all", "On every view of the sheet"),
+                            ("one", "One centre line: click two edges or points")], "all", 290)
+            pop.add_row(how, stretch=True)
+            if not pop.run():
+                return
+            if how.currentData() == "one":
+                Centerline().Activated()
                 return
             views = [v for v in core.part_views(page)
                      if not v.isDerivedFrom("TechDraw::DrawViewDetail")]
@@ -2536,31 +2548,43 @@ class TitleBlockDialog(QtWidgets.QDialog):
             self.done(2)
         self.layout_combo.currentIndexChanged.connect(switch)
         row.addWidget(self.layout_combo)
-        fmap = QtWidgets.QPushButton("Fields DrawingKit fills...")
-        fmap.setToolTip("Which field of this title block gets the title, drawing number, "
-                        "revision, scale, sheet, date, drawn by... (for templates that name "
-                        "their fields their own way)")
-        fmap.clicked.connect(self.open_field_map)
-        row.addWidget(fmap)
-        design = QtWidgets.QPushButton("Design title blocks...")
-        design.setToolTip("Draw your own title block: cells for fields, fixed text, your logo, "
-                          "the tolerances by size, the projection symbol")
-        design.clicked.connect(self.open_designer)
-        row.addWidget(design)
-        row.addSpacing(16)
-        row.addWidget(QtWidgets.QLabel("New sheets:"))
-        self.new_combo = QtWidgets.QComboBox()
-        for val, text in (("auto", "As the drawing standard (ISO or ASME)"),
-                          ("ISO", "ISO"), ("ANSI", "ASME")):
-            self.new_combo.addItem(text, val)
-        for k, name in own:
-            self.new_combo.addItem(name, "custom:" + k)
+        self.action = None
+        fill_part = QtWidgets.QPushButton("Fill from the part")
+        fill_part.setToolTip("Fill empty fields from the part (name, material, drawing number) "
+                             "and your FreeCAD author name, and number the sheets. Fields "
+                             "you typed in are kept.")
+        fill_part.clicked.connect(lambda: self._act("fill"))
+        row.addWidget(fill_part)
+        sym = QtWidgets.QPushButton("Add symbol...")
+        sym.setToolTip("A surface texture symbol (√ with its Ra value, process, lay) in the "
+                       "title block for the general finish: pick it, then click where it goes")
+        sym.clicked.connect(lambda: self._act("symbol"))
+        row.addWidget(sym)
+        # the rarely needed things, out of the way
         try:
-            pref = App.ParamGet(tb.PREFS).GetString(tb.STYLE_PREF, "auto") or "auto"
+            self.new_pref = App.ParamGet(tb.PREFS).GetString(tb.STYLE_PREF, "auto") or "auto"
         except Exception:
-            pref = "auto"
-        self.new_combo.setCurrentIndex(max(0, self.new_combo.findData(pref)))
-        row.addWidget(self.new_combo)
+            self.new_pref = "auto"
+        more = QtWidgets.QPushButton("More")
+        menu = QtWidgets.QMenu(more)
+        menu.addAction("Design title blocks...", self.open_designer)
+        menu.addAction("Fields DrawingKit fills...", self.open_field_map)
+        sub = menu.addMenu("Title block of new sheets")
+        group = QtGui.QActionGroup(sub) if hasattr(QtGui, "QActionGroup") else \
+            QtWidgets.QActionGroup(sub)
+        for val, text in [("auto", "As the drawing standard (ISO or ASME)"),
+                          ("ISO", "ISO"), ("ANSI", "ASME")] + \
+                [("custom:" + k, name) for k, name in own]:
+            a = sub.addAction(text)
+            a.setCheckable(True)
+            a.setChecked(val == self.new_pref)
+            group.addAction(a)
+            a.triggered.connect(lambda _c=False, v=val: setattr(self, "new_pref", v))
+        menu.addSeparator()
+        menu.addAction("Use company file...", self.use_company)
+        menu.addAction("Save * to company file...", self.save_company)
+        more.setMenu(menu)
+        row.addWidget(more)
         row.addStretch(1)
         lay.addLayout(row)
         # general tolerances by size range (a table on the sheet)
@@ -2583,29 +2607,26 @@ class TitleBlockDialog(QtWidgets.QDialog):
                                 "the company file, then your own defaults on top.")
         note.setWordWrap(True)
         lay.addWidget(note)
-        comp = QtWidgets.QHBoxLayout()
-        self.comp_label = QtWidgets.QLabel()
-        self._show_company()
-        choose = QtWidgets.QPushButton("Use company file...")
-        choose.setToolTip("Point DrawingKit at a defaults file, e.g. on a shared drive")
-        choose.clicked.connect(self.use_company)
-        comp.addWidget(self.comp_label, 1)
-        comp.addWidget(choose)
-        lay.addLayout(comp)
         self._sets_row(lay)
         btns = QtWidgets.QHBoxLayout()
         mine = QtWidgets.QPushButton("Save * as my defaults")
         mine.clicked.connect(self.save_mine)
-        company = QtWidgets.QPushButton("Save * to company file...")
-        company.clicked.connect(self.save_company)
         btns.addWidget(mine)
-        btns.addWidget(company)
+        self.comp_label = QtWidgets.QLabel()
+        self._show_company()
+        btns.addWidget(self.comp_label)
         btns.addStretch(1)
         ok = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
         ok.accepted.connect(self.accept)
         ok.rejected.connect(self.reject)
         btns.addWidget(ok)
         lay.addLayout(btns)
+
+    def _act(self, what):
+        """Fill from the part / add a symbol: the form closes (keeping what
+        was typed), does it and, for the fill, opens again."""
+        self.action = what
+        self.done(2)
 
     def open_field_map(self):
         if FieldMapDialog(self.page, parent=self).run():
@@ -2625,7 +2646,7 @@ class TitleBlockDialog(QtWidgets.QDialog):
 
     def _show_company(self):
         path = self.tb.company_file()
-        self.comp_label.setText("Company file: %s" % (path or "none"))
+        self.comp_label.setText("Company file: %s" % (os.path.basename(path) if path else "none"))
         self.comp_label.setToolTip(path or "")
 
     def values(self):
@@ -2870,9 +2891,9 @@ class TitleBlockSymbol:
     def IsActive(self):
         return App.ActiveDocument is not None and bool(pages(App.ActiveDocument))
 
-    def Activated(self):
+    def Activated(self, page=None):
         from . import tbsymbols
-        page = target_page()
+        page = page or target_page()
         if page is None:
             warn("Open the page first.")
             return
@@ -2936,8 +2957,26 @@ def edit_title_block(page, focus=None):
             redraw_template(page)
             continue
         vals = dlg.values()
+        tb.set_style_pref(dlg.new_pref)
+        if dlg.action in ("fill", "symbol"):
+            def fill(vals=vals, what=dlg.action):
+                n = len(tb.write_by_hand(page, vals))
+                if what == "fill":
+                    n += len(core.fill_title_block(page))
+                    try:
+                        core.set_title_block_scale(page, core.view_scale(core.page_content(page)[0]))
+                    except Exception:
+                        pass
+                    core.renumber_sheets(doc)
+                return n
+            total += run_in_transaction(doc, "DrawingKit title block", fill)
+            doc.recompute()
+            redraw_template(page)
+            if dlg.action == "symbol":
+                TitleBlockSymbol().Activated(page)
+                break
+            continue
         want = dlg.switch_to or dlg.layout_combo.currentData()
-        tb.set_style_pref(dlg.new_combo.currentData())
         cur = layout_key(page)
         tol = (dlg.tol_table, dlg.units()) if dlg.tol_changed else None
 
@@ -3833,9 +3872,9 @@ class OrdinateDims:
 class Centerline:
     def GetResources(self):
         return {"Pixmap": icon("DrawingKit_Centerline.svg"),
-                "MenuText": "Centerline",
+                "MenuText": "Centre line between two edges",
                 "ToolTip": "Click two edges (e.g. the sides of a hole or shaft seen from the "
-                           "side) or two points: a centerline is drawn midway, extending a "
+                           "side) or two points: a centre line is drawn midway, extending a "
                            "little past them. It follows the view."}
 
     def IsActive(self):
@@ -3852,12 +3891,12 @@ class Centerline:
         def done(view, picks):
             if len(picks) < 2:
                 return
-            run_in_transaction(doc, "DrawingKit centerline",
+            run_in_transaction(doc, "DrawingKit centre line",
                                lambda: drafting.add_centerline(view, picks[0], picks[1]))
             doc.recompute()
-            say("Centerline added")
+            say("Centre line added")
 
-        _pick_entities(page, "Centerline: click two edges or two points (Esc to cancel).", done,
+        _pick_entities(page, "Centre line: click two edges or two points (Esc to cancel).", done,
                        max_picks=2)
 
 
@@ -4567,8 +4606,8 @@ class PropertiesDialog(QtWidgets.QDialog):
 
         s = settings
         f = tab("Standard and units")
-        self.standard = ui.combo(standards.CHOICES, s["standard"], 210)
-        f.addRow("Drawing standard", self.standard)
+        self.standard = ui.combo(standards.UNIT_CHOICES, s["standard"], 210)
+        f.addRow("Drawing standard and unit", self.standard)
         self.projection = ui.combo([("First angle", "First angle (ISO)"),
                                     ("Third angle", "Third angle (ASME)")], s["projection"], 210)
         f.addRow("Projection", self.projection)
@@ -4665,8 +4704,10 @@ class PropertiesDialog(QtWidgets.QDialog):
                 "gears_simplified": self.gears.isChecked()}
 
     def fill(self, s):
+        from . import standards
         if "standard" in s:
-            self.standard.setCurrentIndex(max(0, self.standard.findData(s["standard"])))
+            self.standard.setCurrentIndex(max(0, self.standard.findData(
+                standards.as_choice(s["standard"]))))
         if "projection" in s:
             self.projection.setCurrentIndex(max(0, self.projection.findData(s["projection"])))
         if "decimals" in s:
@@ -4862,16 +4903,15 @@ COMMAND_GROUPS = [
                           "DrawingKit_SpeedToggle"]),
     ("DrawingKit dimensions", ["DrawingKit_Dimension", "DrawingKit_Ordinate", "DrawingKit_EditDimension",
                                "DrawingKit_DualDimensions",
-                               "DrawingKit_CenterMarks", "DrawingKit_Centerline", "DrawingKit_ThreadLines",
+                               "DrawingKit_CenterMarks", "DrawingKit_ThreadLines",
                                "DrawingKit_HoleCallout", "DrawingKit_Chamfer"]),
     ("DrawingKit annotation", ["DrawingKit_SurfaceFinish", "DrawingKit_Weld",
                                "DrawingKit_Datum", "DrawingKit_DatumTarget",
                                "DrawingKit_ToleranceFrame", "DrawingKit_Flag", "DrawingKit_Note",
                                "DrawingKit_TextStyle", "DrawingKit_LineWeights"]),
     ("DrawingKit tables", ["DrawingKit_PartsList", "DrawingKit_Balloon",
-                           "DrawingKit_HoleTable", "DrawingKit_Table", "DrawingKit_FillTitleBlock",
-                           "DrawingKit_EditTitleBlock", "DrawingKit_DesignTitleBlock",
-                           "DrawingKit_TitleBlockSymbol",
+                           "DrawingKit_HoleTable", "DrawingKit_Table",
+                           "DrawingKit_EditTitleBlock",
                            "DrawingKit_Revision", "DrawingKit_Export"]),
 ]
 
@@ -5117,4 +5157,8 @@ try:
 except Exception as _e:  # drag-anywhere is a convenience; never block loading
     App.Console.PrintWarning("DrawingKit: drag-anywhere not available: %s\n" % _e)
 
-COMMAND_NAMES = [n for n, _ in COMMANDS]
+# still there for macros and toolbars people made, but not in DrawingKit's
+# own menu and toolbars: the Title block form and Centre marks do them
+FOLDED = {"DrawingKit_FillTitleBlock", "DrawingKit_TitleBlockSymbol",
+          "DrawingKit_DesignTitleBlock", "DrawingKit_Centerline"}
+COMMAND_NAMES = [n for n, _ in COMMANDS if n not in FOLDED]

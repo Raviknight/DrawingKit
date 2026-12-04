@@ -19,7 +19,6 @@ _titleblock.user_file = lambda: _NO_DEFAULTS
 _titleblock.company_file = lambda: ""
 _REAL_STYLE = _titleblock.style
 _titleblock.style = lambda: "iso"
-_titleblock.wants_tolerance_row = lambda: False
 from DrawingKitTools import blocks as _blocks
 _blocks.user_dir = lambda: os.path.join(os.path.dirname(_NO_DEFAULTS), "TitleBlocks")
 
@@ -3610,12 +3609,12 @@ class TestTitleBlockDefaults(DocTest):
         self.tmp = tempfile.mkdtemp()
         self.user = os.path.join(self.tmp, "mine.json")
         self.company = os.path.join(self.tmp, "company.json")
-        self._saved = (titleblock.user_file, titleblock.company_file, titleblock.wants_tolerance_row)
+        self._saved = (titleblock.user_file, titleblock.company_file)
         titleblock.user_file = lambda: self.user
         titleblock.company_file = lambda: self.company
 
     def tearDown(self):
-        self.tb.user_file, self.tb.company_file, self.tb.wants_tolerance_row = self._saved
+        self.tb.user_file, self.tb.company_file = self._saved
         import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
         super().tearDown()
@@ -3768,9 +3767,9 @@ class TestTitleBlockDefaults(DocTest):
         self.assertNotIn("title", vals)
 
     def test_new_sheet_gets_defaults_and_keeps_typed_fields(self):
-        self.tb.wants_tolerance_row = lambda: True
-        self.tb.write_file(self.company, {"legal_owner_1": "ACME", "tol_1": "±.03"})
+        self.tb.write_file(self.company, {"legal_owner_1": "ACME", "units": "MM", "tol_1": "±.03"})
         page = core.create_page(self.doc, "A3", "Landscape")
+        self.tb.set_tolerance_row(page, True)          # the older ISO layout's row
         texts = dict(page.Template.EditableTexts)
         self.assertEqual(texts["legal_owner_1"], "ACME")
         self.assertEqual(texts["tol_1"], "±.03")

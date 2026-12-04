@@ -42,7 +42,7 @@ def current(page=None):
         dec = td.GetInt("AltDecimals", 2)
     proj = str(page.ProjectionType) if page is not None else \
         ("First angle" if standards.default_first_angle() else "Third angle")
-    return {"standard": standards.setting(),
+    return {"standard": standards.choice(),
             "projection": proj,
             "decimals": int(dec),
             "show_units": td.GetBool("ShowUnits", False),
@@ -79,7 +79,7 @@ def set_defaults(s):
     td = App.ParamGet(TD_DIMS)
     dk = App.ParamGet(PREFS)
     if "standard" in s:
-        standards.set_setting(s["standard"])
+        standards.set_choice(s["standard"])
     if "decimals" in s:
         td.SetBool("UseGlobalDecimals", False)
         td.SetInt("AltDecimals", int(s["decimals"]))

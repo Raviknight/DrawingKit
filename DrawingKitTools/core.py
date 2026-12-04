@@ -293,7 +293,6 @@ def create_page(doc, size, orientation, templates=None, drawingkit_template=True
             from . import templates as d2t
             from . import titleblock
             path = d2t.template_path(size, orientation, page_first_angle(page),
-                                     tol_row=titleblock.wants_tolerance_row(),
                                      style=style or titleblock.style())
         except Exception as e:
             App.Console.PrintWarning("DrawingKit template failed, using FreeCAD's: %s\n" % e)

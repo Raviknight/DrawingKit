@@ -465,11 +465,8 @@ def drawing_unit(page):
 def values_unit():
     """'in' or 'mm': the unit TechDraw writes dimension values in (FreeCAD's
     unit system)."""
-    try:
-        schema = App.ParamGet("User parameter:BaseApp/Preferences/Units").GetInt("UserSchema", 0)
-    except Exception:
-        schema = 0
-    return "in" if schema in (2, 3, 5) else "mm"
+    from . import standards
+    return standards.unit()
 
 
 def _num(text):
